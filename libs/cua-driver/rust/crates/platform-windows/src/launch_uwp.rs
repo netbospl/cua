@@ -36,7 +36,6 @@
 //! the module is `#[cfg(target_os = "windows")]`-gated at the crate
 //! root.
 
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -44,11 +43,11 @@ use cua_driver_core::single_flight::SingleFlight;
 
 use windows::core::{Interface, GUID, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, IBindCtx, CLSCTX_LOCAL_SERVER,
     COINIT_APARTMENTTHREADED,
 };
-use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 use windows::Win32::UI::Shell::{
     ApplicationActivationManager, BHID_EnumItems, IApplicationActivationManager, IEnumShellItems,
     IShellItem, IShellItem2, SHCreateItemFromParsingName, AO_NONE, SIGDN_NORMALDISPLAY,
@@ -121,23 +120,17 @@ pub fn launch_uwp(aumid: &str, args: &str) -> windows::core::Result<u32> {
     let aumid_h = HSTRING::from(aumid);
     let args_h = HSTRING::from(args);
 
-    // Snapshot prior foreground BEFORE activation — that's our restore
-    // target. Captured even if null; the restore step is a no-op then.
-    let prior_foreground = unsafe { GetForegroundWindow() };
+    let prior = cua_driver_core::desktop_state::DesktopMode::prior(|| {
+        Some(unsafe { GetForegroundWindow() })
+    });
 
     let pid = unsafe {
         manager.ActivateApplication(PCWSTR(aumid_h.as_ptr()), PCWSTR(args_h.as_ptr()), AO_NONE)?
     };
 
-    // Restore the prior foreground window. AppX activation has already
-    // run by this point and may have stolen focus; flip it back so the
-    // human's typing context is preserved. The restore is best-effort —
-    // failures (null prior, target window destroyed, target hung) are
-    // logged at debug level and otherwise swallowed because the launch
-    // itself succeeded and we don't want to fail the tool call on a
-    // focus-restore corner case.
-    restore_foreground_best_effort(prior_foreground);
-
+    if let Some(window) = prior {
+        restore_foreground_best_effort(window);
+    }
     Ok(pid)
 }
 
@@ -180,7 +173,7 @@ fn restore_foreground_best_effort(prior: HWND) {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         unsafe {
-            if !IsWindow(prior).as_bool() {
+            if !IsWindow(Some(prior)).as_bool() {
                 tracing::debug!(target: "launch_uwp", "prior foreground HWND no longer valid");
                 return;
             }
@@ -297,7 +290,7 @@ where
     let Some(permit) = gate.try_acquire() else {
         return Err(AppsFolderLookupError::Busy);
     };
-    let timed_out = permit.timeout_flag();
+    let deadline = permit.deadline();
     let worker = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         work()
@@ -313,11 +306,9 @@ where
             Err(AppsFolderLookupError::Unavailable)
         }
         Err(_) => {
-            timed_out.store(true, Ordering::Release);
-            // Also arm the cooldown on the caller side. The worker can
-            // return between the deadline firing and observing
-            // `timed_out`; recording it here closes that race.
-            gate.arm_cooldown();
+            // Starts the cooldown even when the worker returned between
+            // the deadline firing and this call.
+            deadline.expire();
             Err(AppsFolderLookupError::Timeout)
         }
     }
@@ -523,7 +514,7 @@ fn pwstr_to_string_and_free(p: PWSTR) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::Instant;
 
     #[tokio::test]

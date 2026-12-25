@@ -24,8 +24,8 @@ wrapper with extra steps.
 
 ### How the contract is enforced per call: the `delivery_mode` field
 
-Every Windows input tool (`click`, `double_click`, `right_click`,
-`drag`, `scroll`, `press_key`, `hotkey`, `type_text`) accepts an
+Every Windows input tool (`click`,
+`drag`, `scroll`, `press_key`, `type_text`) accepts an
 optional `delivery_mode` field: this mirrors the macOS `delivery_mode`
 surface (same name, same two values). The default is `"background"`:
 strict no-foreground:
@@ -46,15 +46,6 @@ strict no-foreground:
 > **the agent (not the driver) decides** whether to escalate to
 > `delivery_mode:"foreground"` (the rung where fronting is explicitly opted
 > into). A `background` call will never raise, restack, flash, or steal focus.
-
-> **Removed: the legacy `"auto"` mode.** Earlier builds had a third
-> Windows-only `dispatch:"auto"` mode (silent SendInput fallback on
-> known-problematic targets). It was removed in the macOS-alignment pass
-> because it could front the target _without the caller opting in_:
-> breaking the no-foreground contract macOS guarantees. Any unrecognised
-> value (including a stray `"auto"`) now resolves to `"background"`. If you
-> have notes/snippets that pass `dispatch:"auto"`, switch to an explicit
-> `delivery_mode:"foreground"` for the cases that need fronting.
 
 ### Always try `delivery_mode:"background"` first
 
@@ -142,7 +133,9 @@ frontmost state:
   helps but does not block activation for apps that call
   `SetForegroundWindow` themselves on startup (Edge, most browsers,
   Office, most installers). **Never use `Start-Process` to launch a
-  visible app.** Use `launch_app`: it goes through
+  visible app**, except for a program that needs administrator rights
+  (see [Programs that need administrator rights](#programs-that-need-administrator-rights)).
+  Use `launch_app`: it goes through
   `SW_SHOWNOACTIVATE` and wraps an internal `VK_NONAME keybd_event`
   trick that the OS treats as "user activity from another window," so
   the target's own `SetForegroundWindow` call is denied per Windows
@@ -180,8 +173,7 @@ frontmost state:
   `click({pid, element_token})` instead: both route per-pid and
   never touch the OS cursor.
 - **`SendInput(KEYBDINPUT)` with no target HWND**: same idea, it goes
-  to the focused window, not your target. Use `hotkey({pid, keys:
-[...]})` which uses `PostMessage(WM_KEYDOWN/UP)` to the named pid's
+  to the focused window, not your target. Use `press_key({pid, key, modifiers})` which uses `PostMessage(WM_KEYDOWN/UP)` to the named pid's
   focused window.
 - **Keyboard shortcuts that semantically mean "focus here":
   Chromium / Edge / Firefox `Ctrl+L` (focus address bar),
@@ -189,7 +181,7 @@ frontmost state:
   cycle).** These aren't pure key events: the receiving app
   interprets "user wants to type here" as activation intent and
   raises its window to be key. Even when delivered to a backgrounded
-  pid via `hotkey`, the downstream app pulls focus. **For omnibox
+  pid via `press_key`, the downstream app pulls focus. **For omnibox
   navigation specifically**, the correct path is `launch_app({path:
 "...msedge.exe", additional_arguments: ["https://example.com/"]})`.
   This hands the URL to the selected browser process; no omnibox dance
@@ -220,10 +212,10 @@ frontmost state:
   switcher), `Win+D` (show desktop), `Win+L` (lock), `Win+M` /
   `Win+Up/Down` (minimize / maximize). All hard-coded to the shell
   and visibly disruptive: they bypass any per-pid routing. Forbidden
-  in `hotkey` calls regardless of target pid.
+  in `press_key` calls regardless of target pid.
 - **`taskkill /F /IM <exe>` to close an app the user is using**:
   not a focus-steal but a data-loss vector. Use
-  `hotkey({pid, keys:["alt","f4"]})` and let the app close cleanly,
+  `press_key({pid,key:"f4",modifiers:["alt"]})` and let the app close cleanly,
   or ask the user first.
 
 Reading state is fine. Listing windows, reading registry, querying
@@ -262,19 +254,20 @@ best-effort: `SetForegroundWindow` from non-UIAccess processes is subject
 to Windows' foreground-lock and may silently no-op: failures are logged
 at `tracing::trace!` and not surfaced as errors.
 
-**`hotkey` modifier dispatch on Chromium/Electron (Windows).** When
-the target is detected as a Chromium-family window (`Chrome_WidgetWin_*`
-class, covering every Chromium browser AND every Electron app: Chrome,
-Edge, Brave, Arc, Vivaldi, Slack, VS Code, Discord, Teams, Notion),
-`hotkey` with modifiers routes through `PostMessage(WM_KEYDOWN/UP)`
-instead of `SendInput`: no foreground swap. Chromium's
-`Browser::HandleKeyboardEvent` reads modifier state from the WM_KEYDOWN
-LPARAM bits, NOT from `GetKeyState`, so PostMessage delivery works for
-real accelerators (Ctrl+T, Ctrl+W, Ctrl+L, Ctrl+Shift+B, etc.). The
-SendInput-swap path (`send_key_synthesized`) remains the dispatch for
-**non-Chromium Win32 + modifiers**: classic apps (LibreOffice, FAR,
-classic Notepad) use `TranslateAccelerator` which requires the system
-modifier state updated, and PostMessage can't do that.
+**Background shortcuts on Windows.** For a classic Win32 menu shortcut,
+pass `pid` and `window_id` to `press_key` without an element or coordinates.
+For example, `"keys":["ctrl","s"]` can invoke an enabled Save item that
+displays Ctrl+S. The driver matches Ctrl with an optional Shift and one
+ASCII letter or digit. It posts the unique menu command without opening
+the menu. Verify the effect from fresh state before retrying.
+
+Posting modifier keys leaves `GetKeyState` unchanged, so a chord can land
+as a bare key (Ctrl+Z typing `z` into classic Notepad). When no background
+route is available, `press_key` calls with modifiers return
+`background_unavailable` (`event_kind:"key_combo"`). Retry with
+`delivery_mode:"foreground"` only if the user allows the window to come
+forward. XAML/UWP `press_key` targets keep their UIA accelerator route, and a
+WPF window that already holds foreground keeps the posted route.
 
 **`modifier` on a _background_ click is a Windows residual.** A
 backgrounded click delivers through UIA `Invoke` or `PostMessage`, and
@@ -331,7 +324,7 @@ On PowerShell, prefer piping JSON to the CLI to avoid argument-quoting errors:
 ```
 
 Reuse the same explicit label for a multi-call CLI run and end it afterward.
-For recording or browser preparation, use one persistent MCP connection.
+For recording or browser preparation, use one persistent `mcp --legacy-mcp` connection.
 
 ### Intent → tool mapping
 
@@ -341,15 +334,16 @@ gone wrong: re-read "The no-foreground contract" above.
 | Intent                             | Use                                                                                             | Don't use                                                                            |
 | ---------------------------------- | ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
 | Open / launch a Win32 app          | `launch_app({path: "C:\\Program Files\\…\\foo.exe"})` or `{name: "foo"}`                        | `Start-Process`, `cmd /c start`, `& "C:\\path\\foo.exe"`                             |
+| Start an app that needs admin rights | ask the user, then `Start-Process <exe> -Verb RunAs` ([details](#programs-that-need-administrator-rights)) | `launch_app` (never elevates)                                                        |
 | Open / launch a UWP / packaged app | `launch_app({aumid: "Microsoft.Foo_8wekyb3d8bbwe!App"})`                                        | `explorer.exe shell:AppsFolder\\<AUMID>`, Start Menu typing                          |
 | Open a URL in the default browser  | `launch_app({urls: ["https://example.com"]})`                                                   | `Start-Process "https://…"`, `explorer.exe ms-edge:…`, `cmd /c start "" "https://…"` |
 | Find a pid                         | `list_apps` or `launch_app`'s return                                                            | `Get-Process`, `tasklist`, Win+S typing                                              |
 | Enumerate an app's windows         | `list_windows({pid})`, or read the `windows` array `launch_app` already returns                | `Get-Process \| Where-Object { $_.MainWindowHandle }`                                |
 | Move or resize one exact window    | `set_window_frame({pid, window_id, x, y, width, height})`                                       | PowerShell Add-Type wrappers, Win+Arrow, or title-bar dragging                       |
-| Click / type / scroll / keys       | `click`, `type_text`, `scroll`, `press_key`, `hotkey`                                           | `SendInput`, `cliclick`-style C# add-types, AutoHotkey scripts                       |
+| Click / type / scroll / keys       | `click`, `type_text`, `scroll`, `press_key`                                           | `SendInput`, `cliclick`-style C# add-types, AutoHotkey scripts                       |
 | Drag / drag-and-drop               | `drag({pid, from_x, from_y, to_x, to_y})`                                                       | `SendInput` with `MOUSEEVENTF_MOVE`, mouse_event                                     |
 | Screenshot                         | `get_window_state` (window) or authorized `get_desktop_state` (desktop)                         | `[System.Windows.Forms.Screen]::CopyFromScreen`, `nircmd savescreenshot`             |
-| Quit an app                        | ask the user first, then `hotkey({pid, keys:["alt","f4"]})`                                     | `taskkill /F`, `Stop-Process -Force`, `Get-Process \| Stop-Process`                  |
+| Quit an app                        | ask the user first, then `press_key({pid,key:"f4",modifiers:["alt"]})`                                     | `taskkill /F`, `Stop-Process -Force`, `Get-Process \| Stop-Process`                  |
 | Hand a file/URL to an app          | `launch_app({urls:[<path>]})` (default app) or `{path: "...exe", additional_arguments:[<file>]}` (specific app) | `& "app.exe" "file"`, `Invoke-Item`, shell associations                              |
 
 ### The narrow carve-out
@@ -357,7 +351,9 @@ gone wrong: re-read "The no-foreground contract" above.
 The **only** legitimate use of `SetForegroundWindow` or
 `Start-Process` with a foreground app is when the user **explicitly**
 asked for frontmost state ("bring Edge to the front", "make
-Calculator visible", "I want to see it"). Reaching for it because a
+Calculator visible", "I want to see it"). The other exception is starting a
+program that needs administrator rights, after the user agreed (see
+[Programs that need administrator rights](#programs-that-need-administrator-rights)). Reaching for it because a
 tool call returned something confusing is wrong: diagnose first.
 
 When a cua-driver surprises you, diagnose cua-driver first:
@@ -372,7 +368,7 @@ When a cua-driver surprises you, diagnose cua-driver first:
   point.
 - **`stale_element_token` / `No cached UIA state`?** You either
   skipped `get_window_state` this turn or used a token from an older
-  snapshot. Snapshots are keyed on `(pid, window_id)`: tokens don't carry across windows of
+  snapshot. Snapshots are keyed on `(session, pid, window_id)`: tokens don't carry across windows of
   the same app. Re-snapshot with the same window_id you're about to
   click in.
 - **`Invalid window handle (0x80070578)`?** The HWND you passed is
@@ -388,18 +384,10 @@ When a cua-driver surprises you, diagnose cua-driver first:
   element px action (x,y clicks off the screenshot) on visible content
   (acceptable for exploration; pair with screenshots).
 - **Empty tree, or a snapshot with no image?** `get_window_state`
-  returns **both** the UIA tree and a screenshot by default: there is no
-  capture mode to pick. If the tree came back empty, the response is
+  returns **both** the UIA tree and a screenshot by default.
+  If the tree came back empty, the response is
   `degraded` (no UIA provider: retry once for lazy trees, see the note
-  above); act by **px** off the screenshot in the same response. The
-  `capture_mode` param is **deprecated and ignored**: it's still accepted
-  so old callers don't error, but both the tree and the image come back
-  regardless of what you pass.
-- **`list_windows` returns Win32 windows but misses UWP / WebView2
-  windows?** UIA desktop enumeration may be degraded because a provider
-  is unresponsive. `list_windows` falls back to Win32-only output instead
-  of hanging; run `cua-driver doctor` and retry after the provider
-  recovers.
+  above). Act by **px** off the screenshot in the same response.
 - **Need full-display capture?** Use `get_desktop_state` only for a desktop
   coordinate loop. To verify a specific window, use
   `get_window_state(pid, window_id)` instead; it works while backgrounded.
@@ -475,12 +463,74 @@ your prior tool calls earned.
    needs:
    - No admin elevation for normal use (UIA, PostMessage, UWP
      activation all work from a standard user token).
-   - UAC elevation **only** for `autostart` registration if a
-     system-wide scheduled task is requested (per-user task is
-     non-elevated and the default).
+   - Registering the default per-user autostart task requires an
+     elevated process because the task uses `RunLevel=Highest`.
+     When `install.ps1` reaches registration in an unelevated shell,
+     it requests UAC elevation to run `cua-driver autostart enable`.
    - SmartScreen: on a fresh install, Windows Defender SmartScreen
      may flag the unsigned binary on first run. Click "More info →
      Run anyway" once.
+
+### Programs that need administrator rights
+
+`launch_app` never requests administrator rights, and has no option to.
+When the Driver itself is elevated, it launches with a standard-user token
+so the app does not inherit administrator rights (#3607). A program that
+checks for them itself, such as the uninstaller of a per-machine install,
+then starts and refuses to continue (for example: "This installation can
+only be uninstalled by a user with administrative privileges.").
+
+The Driver cannot start such a program for you. The route is:
+
+1. Ask the user first. Starting a program with administrator rights is
+   their decision, and Windows asks them to approve it in a UAC prompt on
+   the secure desktop, which the Driver can neither see nor click.
+2. Once they agree, start it outside the Driver, or have the user start it
+   (right-click → **Run as administrator**). From PowerShell:
+   ```powershell
+   Start-Process "C:\path\to\program.exe" -Verb RunAs
+   ```
+   This is an allowed `Start-Process` launch of a visible app: it
+   brings the program to the front, and the user has to approve the UAC
+   prompt anyway.
+3. Drive its windows with the Driver as usual (`list_windows`,
+   `get_window_state`, `click`). Windows blocks a lower-integrity process
+   from sending input to a higher-integrity window (UIPI), so this works
+   only when the Driver runs at the same or a higher integrity level than
+   the program. Check `check_permissions`: `elevated: true` with
+   `integrity_level: "High"` can drive an elevated program. A Driver at
+   Medium integrity cannot send it input (background actions return
+   `background_uipi_blocked`) and may not be able to read it either. Tell
+   the user instead of retrying.
+
+### Elevation across `call`, `mcp`, and the daemon
+
+`cua-driver.exe` does not drop privileges (`requestedExecutionLevel` is
+`asInvoker`). It runs at the integrity level of whichever process owns the
+runtime:
+
+- **`cua-driver call` and `cua-driver mcp --socket <pipe>`** execute inside
+  the running `cua-driver serve` daemon (default `\\.\pipe\cua-driver`). The
+  autostart task (`cua-driver autostart enable`) registers that daemon with
+  `RunLevel=Highest`, so on an administrator account it runs at High
+  integrity (`0x3000`). A daemon started manually with `cua-driver serve`
+  inherits the launching shell's token instead.
+- **Bare `cua-driver mcp` (and `--direct`) in an interactive session** owns
+  a direct in-process runtime and inherits the integrity level of the shell
+  or MCP client that spawned it (typically Medium, `0x2000`, from a standard
+  terminal or IDE). From Session 0 (such as SSH), bare `cua-driver mcp`
+  auto-proxies to the default daemon when one is listening.
+
+Because `call` and bare interactive `mcp` run in different processes,
+`check_permissions` can legitimately report different integrity levels across
+the two surfaces (for example High via `call` against the autostart daemon
+and Medium via bare `mcp` from a non-elevated client). Read the `source`
+object (`attribution`, `direct_runtime`, `embedded`, `pid`, `parent_pid`,
+`session_id`, `executable`, `note`) to see which process answered. To run an
+elevated MCP session, either connect MCP to the elevated daemon with
+`--socket \\.\pipe\cua-driver` (which uses the daemon's permission mode and
+serves the full legacy tool list) or launch the MCP client or host elevated
+so its direct runtime inherits High integrity.
 
 ## Using cua-driver from the shell
 
@@ -522,7 +572,7 @@ Do not assume the window array is populated immediately on a cold launch.
 - **Before**: the pre-action snapshot resolves the `element_token`
   you're about to use. Targets from previous turns are stale; the
   server replaces the snapshot on every read, keyed on
-  `(pid, window_id)`, and lists the replaced ids in
+  `(session, pid, window_id)`, and lists the replaced ids in
   `invalidated_snapshot_ids`. Tokens from turn N don't resolve in turn
   N+1, and targets from window A don't resolve against window B of
   the same app. Skip this and element actions fail with
@@ -629,7 +679,7 @@ way through and the click no-ops. For those, the only options are:
 
 - Bring the window to top first (focus steal: ask the user before
   doing this, and document why), then synthesize input
-- Use the app's keyboard interface via `hotkey` if available
+- Use the app's keyboard interface via `press_key` if available
 
 `SendInput` is **not** a silent-fallback option here: it would
 steal focus from whatever the user is doing.
@@ -642,7 +692,7 @@ by-coord equivalent of `ShowContextMenu`, and `Invoke()` is single-
 fire by definition. The action result reports `route:"synthetic_events"`
 regardless of the target's UWP-ness: this is expected and
 **will not work for UWP context menus**. To open a UWP context menu,
-prefer `hotkey({pid, keys: ["shift", "f10"]})` against the focused
+prefer `press_key({pid,key:"f10",modifiers:["shift"]})` against the focused
 UWP element.
 
 ## UWP / packaged apps: the AUMID layer
@@ -703,16 +753,13 @@ Get-StartApps | Where-Object Name -like "*Calculator*"
 
 ## Browsers and embedded webviews on Windows
 
-Use the typed, exact-binding workflow in `BROWSER.md` for Chrome and Edge page
+Use the exact-binding workflow in `BROWSER.md` for Chrome and Edge page
 content. Windows has validated trusted background browser clicks when the
 driver runs in an interactive user desktop. A daemon in Session 0 cannot
 provide representative UIA, capture, focus, or browser evidence.
 
-Ref- and coordinate-targeted browser mutations also drive the declared
-session's agent cursor. The adapter converts the live CDP page point into the
-bound window's DPI-aware screen coordinates, pins the overlay above that
-window, and keeps only the selected tab's session cursor visible. This visual
-feedback never moves the physical pointer or changes browser input delivery.
+CDP pointer commands take viewport CSS coordinates in the chosen tab.
+They do not move the system pointer.
 
 Keep browser chrome and native dialogs on the normal UIA/PX ladder in this
 file. This includes tabs, the address bar, menus, permission prompts,
@@ -721,11 +768,10 @@ switching shortcuts, `Start-Process`, and shell activation paths when the user
 expects background operation.
 
 WebView2 inside a non-browser host is not automatically equivalent to a
-standalone Edge target. Use typed browser mutation only when
-`get_browser_state` returns an exact binding and `mutation_allowed:true` for
+standalone Edge target. Use CDP commands only when
+[browser inspection](BROWSER.md) confirms an exact, writable binding for
 the selected `(pid, window_id)`. Otherwise use the native UIA/PX route or
-accept the structured refusal. Firefox page mutation is not supported by the
-typed browser tools yet.
+accept the structured refusal. Use native tools for Firefox.
 
 ## Common failure modes (Windows-specific)
 
@@ -741,14 +787,14 @@ typed browser tools yet.
   silent no-op on UWP). Switch to `element_token` mode. Symptom:
   the action result reports `route:"synthetic_events"` instead of
   `route:"accessibility"`.
-- **LibreOffice (VCL) `type_text` / `hotkey` reported success but
+- **LibreOffice (VCL) `type_text` / `press_key` reported success but
   nothing happened**: VCL/SAL apps route accelerators through
   `TranslateAccelerator` (reads `GetKeyState`, which PostMessage doesn't
   update) and the Calc/Writer document grid only takes real keystrokes
   when a cell is in edit mode, so background `WM_CHAR` / key-combos are
   silently dropped. Two honesty mechanisms now cover this instead of a
   blind success:
-  - **`hotkey` / `press_key`** (keystroke + key-combo): `delivery_mode:"background"`
+  - **`press_key`** (keystroke + key-combo): `delivery_mode:"background"`
     surfaces a `background_unavailable` error for VCL.
   - **`type_text`** does a **UIA read-back** and returns the shared
     `ActionResult`. With an `element_token`, the ValuePattern path returns
@@ -801,7 +847,7 @@ typed browser tools yet.
 - Daemon version and install paths
 - Current session ID (must be ≥1)
 - COM apartment status (STA / MTA / uninitialized)
-- UIA reachability (can we create `CUIAutomation` and enumerate desktop children?)
+- UIA reachability (can we create `CUIAutomation` and read the cached desktop root element?)
 - AppX broker reachability (for packaged-app activation)
 - PATH state (is `cua-driver` actually on PATH?)
 - Autostart Scheduled Task status

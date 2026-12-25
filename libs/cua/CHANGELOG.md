@@ -1,5 +1,549 @@
 # Changelog
 
+## [0.35.2](https://github.com/trycua/cua/compare/cua-sdk-v0.35.1...cua-sdk-v0.35.2) (2026-12-25)
+
+
+### Bug Fixes
+
+* **cua-daemon-core:** cut a long error to fit in a status ([#9203](https://github.com/trycua/cua/issues/9203)) ([41f2453](https://github.com/trycua/cua/commit/41f2453a5d93a39080f6f35cf0d21223403d64a7))
+* **cua-sdk:** keep presence cursors off QUIC through a daemon passthrough ([#8944](https://github.com/trycua/cua/issues/8944)) ([f5c9e0a](https://github.com/trycua/cua/commit/f5c9e0a2bf021e108a85a45439cad88584dd7eae))
+* **spaces:** cancel the volume relay after guest detach ([#8962](https://github.com/trycua/cua/issues/8962)) ([2d5d993](https://github.com/trycua/cua/commit/2d5d993f30c1280886efdb6cc9498909a2ec5c21))
+
+## [0.35.1](https://github.com/trycua/cua/compare/cua-sdk-v0.35.0...cua-sdk-v0.35.1) (2026-12-25)
+
+
+### Bug Fixes
+
+* **cua-vmm:** correct Windows host wording in runtime diagnostics ([#10243](https://github.com/trycua/cua/issues/10243)) ([0ec86d2](https://github.com/trycua/cua/commit/0ec86d245877a4c4b9a640d39db73b7d2bbcf18b))
+
+## [0.35.0](https://github.com/trycua/cua/compare/cua-sdk-v0.34.10...cua-sdk-v0.35.0) (2026-12-24)
+
+
+### ⚠ BREAKING CHANGES
+
+* **cua-driver:** Use browser CDP for pages, click and press_key for gestures, get_desktop_state for display and pointer metadata, and set_agent_cursor for live cursor updates. Migrate Spaces, generated SDK bindings, CLI documentation, and test clients together.
+
+### Features
+
+* **cua-driver:** retire the page stack and consolidate desktop tools ([#10280](https://github.com/trycua/cua/issues/10280)) ([d283957](https://github.com/trycua/cua/commit/d2839575820c9eb8339412f42b1a704d81ee2919))
+
+## [0.34.10](https://github.com/trycua/cua/compare/cua-sdk-v0.34.9...cua-sdk-v0.34.10) (2026-12-23)
+
+
+### Bug Fixes
+
+* **cua-cli:** clarify which AWS resources receive --tag (CUA-5356) ([#10267](https://github.com/trycua/cua/issues/10267)) ([4b8c778](https://github.com/trycua/cua/commit/4b8c77837acc4cf1922890d20fbbd46e7814ee68)), closes [#8808](https://github.com/trycua/cua/issues/8808)
+
+## [0.34.9](https://github.com/trycua/cua/compare/cua-sdk-v0.34.8...cua-sdk-v0.34.9) (2026-12-23)
+
+
+### Bug Fixes
+
+* **keyvault:** verify Linux AppImage peers via FUSE mount and bundle pin (CUA-5356) ([#10259](https://github.com/trycua/cua/issues/10259)) ([4cf5e5d](https://github.com/trycua/cua/commit/4cf5e5d46ad7956aba10407a97cf8f5b27dd437f)), closes [#9231](https://github.com/trycua/cua/issues/9231)
+
+## [0.34.8](https://github.com/trycua/cua/compare/cua-sdk-v0.34.7...cua-sdk-v0.34.8) (2026-12-23)
+
+
+### Bug Fixes
+
+* **cua-vmm:** track, stop, and reap orphaned pasta helpers ([#10237](https://github.com/trycua/cua/issues/10237)) ([c81f596](https://github.com/trycua/cua/commit/c81f5964a2d1607f2ac29edba30c44fc98ffd28c)), closes [#9320](https://github.com/trycua/cua/issues/9320)
+* **relay,mesh:** eliminate mesh netmap recomputation stalls and delivery gaps ([#10240](https://github.com/trycua/cua/issues/10240)) ([af4ccfb](https://github.com/trycua/cua/commit/af4ccfb9309918c896e761d7e67f69b453fcda02)), closes [#6041](https://github.com/trycua/cua/issues/6041)
+
+## [0.34.7](https://github.com/trycua/cua/compare/cua-sdk-v0.34.6...cua-sdk-v0.34.7) (2026-12-23)
+
+
+### Bug Fixes
+
+* **spaces:** list persisted local sandboxes not yet in spaces.json ([#10235](https://github.com/trycua/cua/issues/10235)) ([d3dbcaa](https://github.com/trycua/cua/commit/d3dbcaab0ad56bbd686fcb347a9d84d7c2766888)), closes [#4819](https://github.com/trycua/cua/issues/4819)
+
+## [0.34.6](https://github.com/trycua/cua/compare/cua-sdk-v0.34.5...cua-sdk-v0.34.6) (2026-12-23)
+
+
+### Bug Fixes
+
+* **sandbox:** scope create rollback to the attempt that created the sandbox ([#10221](https://github.com/trycua/cua/issues/10221)) ([5919731](https://github.com/trycua/cua/commit/591973179e89b1bf324fe1e8a17e463b256cfea0)), closes [#10086](https://github.com/trycua/cua/issues/10086)
+* **spaces,cluster:** resolve locally provided durable Spaces and recover single-host pending state ([#10224](https://github.com/trycua/cua/issues/10224)) ([0ae900d](https://github.com/trycua/cua/commit/0ae900d3151c3d6248b48ae99bb28958e2d772c7)), closes [#6257](https://github.com/trycua/cua/issues/6257)
+
+## [0.34.5](https://github.com/trycua/cua/compare/cua-sdk-v0.34.4...cua-sdk-v0.34.5) (2026-12-23)
+
+
+### Bug Fixes
+
+* **cua-cli:** exit 4 from cua auth whoami when no session is stored ([#10210](https://github.com/trycua/cua/issues/10210)) ([5ab5050](https://github.com/trycua/cua/commit/5ab5050fec5b831f5b076e9bf8fa5278f8c58bac)), closes [#4705](https://github.com/trycua/cua/issues/4705)
+* **spaces:** classify direct hosts as computers and surface host lookup errors ([#10201](https://github.com/trycua/cua/issues/10201)) ([97b11b7](https://github.com/trycua/cua/commit/97b11b76e16bea3952639aefbeb81e6a089504ae))
+
+## [0.34.4](https://github.com/trycua/cua/compare/cua-sdk-v0.34.3...cua-sdk-v0.34.4) (2026-12-23)
+
+
+### Bug Fixes
+
+* **daemon:** enforce single-instance takeover and stop concurrent launches ([#10196](https://github.com/trycua/cua/issues/10196)) ([be9186d](https://github.com/trycua/cua/commit/be9186dced1c6c61cc287adf025a77daef66e62b))
+
+## [0.34.3](https://github.com/trycua/cua/compare/cua-sdk-v0.34.2...cua-sdk-v0.34.3) (2026-12-23)
+
+
+### Bug Fixes
+
+* **cua-daemon,cua-spaces:** refresh endpoints and re-attach volume/relay on restart ([#10179](https://github.com/trycua/cua/issues/10179)) ([ccfeea9](https://github.com/trycua/cua/commit/ccfeea943b2501302181f83459afe3eb9aa4cde7))
+* **cua-vmm:** resolve Podman bridge interfaces and preserve probe errors ([#10194](https://github.com/trycua/cua/issues/10194)) ([55c7baf](https://github.com/trycua/cua/commit/55c7baf331d87f823c50291e25ba8cfa8eaae876)), closes [#9643](https://github.com/trycua/cua/issues/9643)
+* **host:** require --rename to change an existing host's display name ([#10188](https://github.com/trycua/cua/issues/10188)) ([11f3bff](https://github.com/trycua/cua/commit/11f3bff9b7021260c7997cbd0a5218ed308138a1)), closes [#4786](https://github.com/trycua/cua/issues/4786)
+* **release:** ship cua-netgw.exe in Windows CLI and Spaces releases ([#10199](https://github.com/trycua/cua/issues/10199)) ([1728ebb](https://github.com/trycua/cua/commit/1728ebb5e6685de18766767e4d0ab2165e6949fb)), closes [#9182](https://github.com/trycua/cua/issues/9182)
+* **teleport:** deliver all matched site items in one grant use ([#10177](https://github.com/trycua/cua/issues/10177)) ([1a83fdd](https://github.com/trycua/cua/commit/1a83fddc295473f2f871a56fdf171eaa9646c529)), closes [#5717](https://github.com/trycua/cua/issues/5717)
+
+## [0.34.2](https://github.com/trycua/cua/compare/cua-sdk-v0.34.1...cua-sdk-v0.34.2) (2026-12-23)
+
+
+### Bug Fixes
+
+* **cua-sdk:** pin Node runtime Cargo dependencies with a lockfile ([#10169](https://github.com/trycua/cua/issues/10169)) ([af485b0](https://github.com/trycua/cua/commit/af485b05fdfbd552e6fab1711ef10b5ece315d86)), closes [#5941](https://github.com/trycua/cua/issues/5941)
+
+## [0.34.1](https://github.com/trycua/cua/compare/cua-sdk-v0.34.0...cua-sdk-v0.34.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **cua-cli:** enable aws feature in SDK release CLI builds ([#10153](https://github.com/trycua/cua/issues/10153)) ([e2390c6](https://github.com/trycua/cua/commit/e2390c66e95a7ee465784851d3e4045942134f22)), closes [#7911](https://github.com/trycua/cua/issues/7911)
+
+## [0.34.0](https://github.com/trycua/cua/compare/cua-sdk-v0.33.9...cua-sdk-v0.34.0) (2026-12-22)
+
+
+### ⚠ BREAKING CHANGES
+
+* **cua-driver:** event-driven BrowserState + raw CDP browser tool, remove legacy browser engine ([#9974](https://github.com/trycua/cua/issues/9974))
+
+### Features
+
+* **cua-driver:** event-driven BrowserState + raw CDP browser tool, remove legacy browser engine ([#9974](https://github.com/trycua/cua/issues/9974)) ([f1a0978](https://github.com/trycua/cua/commit/f1a09780fea94d093874b042f4d350a4b752a1d8))
+
+
+### Bug Fixes
+
+* **cua-host,cua-spaces:** confirm host restarts on configure/resume and align stopped-service UI ([#10144](https://github.com/trycua/cua/issues/10144)) ([ed2fc9f](https://github.com/trycua/cua/commit/ed2fc9f861fa7c8687b941859751e19e84380c72)), closes [#9842](https://github.com/trycua/cua/issues/9842)
+* **cua:** allow checkpoint-fork labels and reconcile Lume checkpoint state and gateways ([#10131](https://github.com/trycua/cua/issues/10131)) ([293e387](https://github.com/trycua/cua/commit/293e38765feaeb6a6e31289124fce0396de8a962)), closes [#8258](https://github.com/trycua/cua/issues/8258)
+
+## [0.33.9](https://github.com/trycua/cua/compare/cua-sdk-v0.33.8...cua-sdk-v0.33.9) (2026-12-22)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** declare no frame reordering in the macOS H.264 SPS ([#10128](https://github.com/trycua/cua/issues/10128)) ([d4daf0c](https://github.com/trycua/cua/commit/d4daf0c8abc7c9ca33d7666fd35b908a1b8af703))
+* **cua-vmm:** run macOS guest commands over the gateway's SSH forward ([#10127](https://github.com/trycua/cua/issues/10127)) ([0112373](https://github.com/trycua/cua/commit/011237321e3939d2358e38372faeb19516f5b78d))
+* **cua-vmm:** treat CUA_MESH as host infrastructure on non-Linux VM guests ([#10126](https://github.com/trycua/cua/issues/10126)) ([b23104c](https://github.com/trycua/cua/commit/b23104ccf6332d50903eeb05ec14961b8ba53f13)), closes [#8805](https://github.com/trycua/cua/issues/8805)
+* **cua:** preserve Windows guest OS for catalog refs and report full timeout budget ([#10116](https://github.com/trycua/cua/issues/10116)) ([cc7cf81](https://github.com/trycua/cua/commit/cc7cf8140a6ec62b1d72c015ae420189ba2790c6)), closes [#8395](https://github.com/trycua/cua/issues/8395)
+
+## [0.33.8](https://github.com/trycua/cua/compare/cua-sdk-v0.33.7...cua-sdk-v0.33.8) (2026-12-22)
+
+
+### Bug Fixes
+
+* **cua-cli:** bundle and sign cua-netgw in SDK release archives ([#10114](https://github.com/trycua/cua/issues/10114)) ([247e42e](https://github.com/trycua/cua/commit/247e42e68637dffca6ca75ac35857aea9292d87c)), closes [#7904](https://github.com/trycua/cua/issues/7904)
+
+## [0.33.7](https://github.com/trycua/cua/compare/cua-sdk-v0.33.6...cua-sdk-v0.33.7) (2026-12-22)
+
+
+### Bug Fixes
+
+* **cua-vmm:** support split-/usr engines in the privileged helper ([#10103](https://github.com/trycua/cua/issues/10103)) ([a9e25c9](https://github.com/trycua/cua/commit/a9e25c9eb03928efb8723e8ebb8c4ced940ddeae)), closes [#8713](https://github.com/trycua/cua/issues/8713)
+
+## [0.33.6](https://github.com/trycua/cua/compare/cua-sdk-v0.33.5...cua-sdk-v0.33.6) (2026-12-22)
+
+
+### Bug Fixes
+
+* **cua-cluster:** honor cancels while recording job acceptance ([#10078](https://github.com/trycua/cua/issues/10078)) ([47e018b](https://github.com/trycua/cua/commit/47e018b0e031e14f5a50e5c96aa44f0552871b7a))
+* **cua-spacesd:** restore repeated viewer clipboard pastes ([#10083](https://github.com/trycua/cua/issues/10083)) ([adecd24](https://github.com/trycua/cua/commit/adecd24fbb904ebf0426f3504e30840630d57680))
+
+## [0.33.5](https://github.com/trycua/cua/compare/cua-sdk-v0.33.4...cua-sdk-v0.33.5) (2026-12-22)
+
+
+### Bug Fixes
+
+* **cluster:** let a sleeping NVIDIA GPU sleep through status reports ([#9940](https://github.com/trycua/cua/issues/9940)) ([da1fcf6](https://github.com/trycua/cua/commit/da1fcf607d734f08d49dfe9b54d71ead3966db0d)), closes [#9925](https://github.com/trycua/cua/issues/9925)
+
+## [0.33.4](https://github.com/trycua/cua/compare/cua-sdk-v0.33.3...cua-sdk-v0.33.4) (2026-12-22)
+
+
+### Bug Fixes
+
+* **deps:** clear npm/pnpm Medium Dependabot alerts ([#10009](https://github.com/trycua/cua/issues/10009)) ([6b0b9b7](https://github.com/trycua/cua/commit/6b0b9b7de168379b3b95150e529f35c3ab7534d0)), closes [#9781](https://github.com/trycua/cua/issues/9781)
+
+## [0.33.3](https://github.com/trycua/cua/compare/cua-sdk-v0.33.2...cua-sdk-v0.33.3) (2026-12-22)
+
+
+### Bug Fixes
+
+* **cua-host:** guard unix mode assertions in host unit test for Windows ([#10003](https://github.com/trycua/cua/issues/10003)) ([ab545e4](https://github.com/trycua/cua/commit/ab545e446afd923f2c56ad902bacadb2a3cff0cf))
+* **teleport:** read cookies from Chrome profiles in a custom folder on macOS ([#9825](https://github.com/trycua/cua/issues/9825)) ([1ccf4cf](https://github.com/trycua/cua/commit/1ccf4cfc9a54ce6f09dc531047d6a0df92cca6fd))
+
+## [0.33.2](https://github.com/trycua/cua/compare/cua-sdk-v0.33.1...cua-sdk-v0.33.2) (2026-12-22)
+
+
+### Bug Fixes
+
+* **cua-host:** confirm Windows service restarts with verified-PID exit wait and rollback ([#9993](https://github.com/trycua/cua/issues/9993)) ([2c41069](https://github.com/trycua/cua/commit/2c410692fd7d2a09386de85d80a9337214782429))
+
+## [0.33.1](https://github.com/trycua/cua/compare/cua-sdk-v0.33.0...cua-sdk-v0.33.1) (2026-12-21)
+
+
+### Bug Fixes
+
+* **cua:** retire cua-agent package and remove workspace dependencies ([#9806](https://github.com/trycua/cua/issues/9806)) ([8efbf70](https://github.com/trycua/cua/commit/8efbf7065cc2f3a302331cc053cd9aebbef1e4c7))
+
+## [0.33.0](https://github.com/trycua/cua/compare/cua-sdk-v0.32.0...cua-sdk-v0.33.0) (2026-12-21)
+
+
+### ⚠ BREAKING CHANGES
+
+* **cua-driver:** remove deprecated tools, Computer History, and obsolete options ([#9903](https://github.com/trycua/cua/issues/9903))
+
+### Features
+
+* **cua-driver:** remove deprecated tools, Computer History, and obsolete options ([#9903](https://github.com/trycua/cua/issues/9903)) ([cac33bb](https://github.com/trycua/cua/commit/cac33bb5539dcc09d25b077e517ff92372b89ab2))
+
+## [0.32.0](https://github.com/trycua/cua/compare/cua-sdk-v0.31.28...cua-sdk-v0.32.0) (2026-12-20)
+
+
+### Features
+
+* **spaces:** prepare installers for cua-spaces CLI and cua-spaces-app GUI ([#9831](https://github.com/trycua/cua/issues/9831)) ([618b5ee](https://github.com/trycua/cua/commit/618b5ee7e4fbf28a22a90fc645048a247b545dc8))
+
+## [0.31.28](https://github.com/trycua/cua/compare/cua-sdk-v0.31.27...cua-sdk-v0.31.28) (2026-12-19)
+
+
+### Bug Fixes
+
+* **deps:** remediate open High/Critical Dependabot alerts (litellm, dhcp) and clear Medium Python lockfile alerts [CUA-5212] ([#9759](https://github.com/trycua/cua/issues/9759)) ([cbc91d3](https://github.com/trycua/cua/commit/cbc91d3ab2a93b615a37df27f266eb955e5ba1df))
+
+## [0.31.27](https://github.com/trycua/cua/compare/cua-sdk-v0.31.26...cua-sdk-v0.31.27) (2026-12-14)
+
+
+### Bug Fixes
+
+* **cua:** keep a stopped Space's network, and start a Space whose network was removed ([#9622](https://github.com/trycua/cua/issues/9622)) ([2f82b8f](https://github.com/trycua/cua/commit/2f82b8f2ff58fed019c5afc3db9de4006f0f5797)), closes [#9621](https://github.com/trycua/cua/issues/9621)
+
+## [0.31.26](https://github.com/trycua/cua/compare/cua-sdk-v0.31.25...cua-sdk-v0.31.26) (2026-12-13)
+
+
+### Bug Fixes
+
+* **cua:** make the supercomputer skill description valid YAML ([#9576](https://github.com/trycua/cua/issues/9576)) ([b152f07](https://github.com/trycua/cua/commit/b152f071518ac5e58d0d11cac0c5b3b6ddad8811))
+
+## [0.31.25](https://github.com/trycua/cua/compare/cua-sdk-v0.31.24...cua-sdk-v0.31.25) (2026-12-13)
+
+
+### Bug Fixes
+
+* **cua-volume:** report head counts when the batch replication test times out ([#9540](https://github.com/trycua/cua/issues/9540)) ([a9238b8](https://github.com/trycua/cua/commit/a9238b84ca42e86c2f5416d0655562b545931bf3))
+
+## [0.31.24](https://github.com/trycua/cua/compare/cua-sdk-v0.31.23...cua-sdk-v0.31.24) (2026-12-12)
+
+
+### Bug Fixes
+
+* **cua:** collect warm-pool images across the macOS runtime switch ([#9486](https://github.com/trycua/cua/issues/9486)) ([f7d4f93](https://github.com/trycua/cua/commit/f7d4f93fd538332cfe9e1f3e362adcf0ab4f0dd5))
+
+## [0.31.23](https://github.com/trycua/cua/compare/cua-sdk-v0.31.22...cua-sdk-v0.31.23) (2026-12-12)
+
+
+### Bug Fixes
+
+* **cua-cli:** load the relay session for embedded doctor --machine ([#9458](https://github.com/trycua/cua/issues/9458)) ([b7a62f6](https://github.com/trycua/cua/commit/b7a62f6fd4576244b469f26962a12593ca3356b7))
+
+## [0.31.22](https://github.com/trycua/cua/compare/cua-sdk-v0.31.21...cua-sdk-v0.31.22) (2026-12-10)
+
+
+### Bug Fixes
+
+* **cua-daemon:** wait for the Space's relay row to come online in relay_spaces test ([#9406](https://github.com/trycua/cua/issues/9406)) ([2cbfd89](https://github.com/trycua/cua/commit/2cbfd8935b1456d7d76f20d5edbb77c97e39ee66)), closes [#8039](https://github.com/trycua/cua/issues/8039)
+
+## [0.31.21](https://github.com/trycua/cua/compare/cua-sdk-v0.31.20...cua-sdk-v0.31.21) (2026-12-10)
+
+
+### Bug Fixes
+
+* **cua:** install the daemon's SIGTERM handler before it publishes daemon.json ([#9396](https://github.com/trycua/cua/issues/9396)) ([1f2d89e](https://github.com/trycua/cua/commit/1f2d89e7774a7bbeec393753203529ecaf4bcfc4))
+
+## [0.31.20](https://github.com/trycua/cua/compare/cua-sdk-v0.31.19...cua-sdk-v0.31.20) (2026-12-10)
+
+
+### Bug Fixes
+
+* **cua-daemon:** find a runtime provider installed in the same clock tick as the last scan ([#9395](https://github.com/trycua/cua/issues/9395)) ([acd3a21](https://github.com/trycua/cua/commit/acd3a21c5f9fbae8faa8d363f0f90dc5ebe07ad7)), closes [#8025](https://github.com/trycua/cua/issues/8025)
+
+## [0.31.19](https://github.com/trycua/cua/compare/cua-sdk-v0.31.18...cua-sdk-v0.31.19) (2026-12-09)
+
+
+### Bug Fixes
+
+* **cua-auth:** fall back to Windows DPAPI when Credential Manager refuses writes ([#9312](https://github.com/trycua/cua/issues/9312)) ([651eb0a](https://github.com/trycua/cua/commit/651eb0adfe3591d39092d8d32ace8aac2dfe90a3))
+
+## [0.31.18](https://github.com/trycua/cua/compare/cua-sdk-v0.31.17...cua-sdk-v0.31.18) (2026-12-08)
+
+
+### Bug Fixes
+
+* **cua:** start Windows status helpers without a console window ([#9258](https://github.com/trycua/cua/issues/9258)) ([cb9173e](https://github.com/trycua/cua/commit/cb9173efb4c2bf6e8131df46e69e27be967384fd))
+
+## [0.31.17](https://github.com/trycua/cua/compare/cua-sdk-v0.31.16...cua-sdk-v0.31.17) (2026-12-08)
+
+
+### Bug Fixes
+
+* **cua-mesh:** a dropped mesh forward's port is closed before forget returns ([#9257](https://github.com/trycua/cua/issues/9257)) ([65e6ee7](https://github.com/trycua/cua/commit/65e6ee76cc9fc1609113b09987468b1c119c2ed9))
+
+## [0.31.16](https://github.com/trycua/cua/compare/cua-sdk-v0.31.15...cua-sdk-v0.31.16) (2026-12-05)
+
+
+### Performance Improvements
+
+* **cua-vmm:** ask the engine host what nftables supports once, not on every create ([#9216](https://github.com/trycua/cua/issues/9216)) ([3f3a48a](https://github.com/trycua/cua/commit/3f3a48aa6c7252713f456f7c69c16786ed3bf434))
+
+## [0.31.15](https://github.com/trycua/cua/compare/cua-sdk-v0.31.14...cua-sdk-v0.31.15) (2026-12-05)
+
+
+### Bug Fixes
+
+* **cua-vmm:** a fork of a memory checkpoint keeps the source's mounts ([#9202](https://github.com/trycua/cua/issues/9202)) ([faddc0f](https://github.com/trycua/cua/commit/faddc0f018c69153da0f01eb3f339f2d3f70fd0d))
+
+## [0.31.14](https://github.com/trycua/cua/compare/cua-sdk-v0.31.13...cua-sdk-v0.31.14) (2026-12-04)
+
+
+### Bug Fixes
+
+* **spaces:** keep a container Space's files across stop and start, with files: keep | discard ([#9195](https://github.com/trycua/cua/issues/9195)) ([8d05201](https://github.com/trycua/cua/commit/8d052010372eedbc860172c87f88fbd0e81ed13e))
+
+## [0.31.13](https://github.com/trycua/cua/compare/cua-sdk-v0.31.12...cua-sdk-v0.31.13) (2026-12-03)
+
+
+### Bug Fixes
+
+* **cua-cli:** read a Space's console log from the engine it runs on ([#9160](https://github.com/trycua/cua/issues/9160)) ([cf2a865](https://github.com/trycua/cua/commit/cf2a865102f89b26aef0674fea1065edbf4b8a91)), closes [#8554](https://github.com/trycua/cua/issues/8554)
+* **cua-daemon:** keep a stored Space's sharing and durable name in ListSpaces and GetSpace ([#9156](https://github.com/trycua/cua/issues/9156)) ([a90b656](https://github.com/trycua/cua/commit/a90b65685d5fa200336cc1334374ebe1060f718d)), closes [#8689](https://github.com/trycua/cua/issues/8689)
+* **cua-spaces-cluster:** do not dial idle draining direct hosts before the first discovery ([#9158](https://github.com/trycua/cua/issues/9158)) ([ef1df82](https://github.com/trycua/cua/commit/ef1df827417965e6b19930898eb71ba7730f9afa)), closes [#8811](https://github.com/trycua/cua/issues/8811)
+* **cua-spaces:** register a relay /m/&lt;id&gt; URL as its own Space ([#9157](https://github.com/trycua/cua/issues/9157)) ([cf2eaa9](https://github.com/trycua/cua/commit/cf2eaa92d6820a087efed0135af007a92ddb791b)), closes [#8688](https://github.com/trycua/cua/issues/8688)
+* **cua-vmm:** let the localhost preset reach a host alias inside another tree's subnet ([#9159](https://github.com/trycua/cua/issues/9159)) ([1bef6dc](https://github.com/trycua/cua/commit/1bef6dc9548e9320a938b2a7ca9d4d221b87ede3)), closes [#8551](https://github.com/trycua/cua/issues/8551)
+
+## [0.31.12](https://github.com/trycua/cua/compare/cua-sdk-v0.31.11...cua-sdk-v0.31.12) (2026-12-02)
+
+
+### Bug Fixes
+
+* **deps:** patch node-tar and ws CVEs ([#9094](https://github.com/trycua/cua/issues/9094)) ([6dbad6a](https://github.com/trycua/cua/commit/6dbad6affa498d9408eceb1a33bb56f99742a7b2))
+
+## [0.31.11](https://github.com/trycua/cua/compare/cua-sdk-v0.31.10...cua-sdk-v0.31.11) (2026-12-01)
+
+
+### Bug Fixes
+
+* **deps:** bump cross-spawn to 7.1.2 (CVE-2026-137199) ([#8997](https://github.com/trycua/cua/issues/8997)) ([f3d8a3f](https://github.com/trycua/cua/commit/f3d8a3fbb89d0475ae24bdfa70ce6a9bb70155bb))
+
+## [0.31.10](https://github.com/trycua/cua/compare/cua-sdk-v0.31.9...cua-sdk-v0.31.10) (2026-12-01)
+
+
+### Bug Fixes
+
+* **cua-sdk:** route Spaces media WebSockets through the HTTP proxy ([#8981](https://github.com/trycua/cua/issues/8981)) ([7585f27](https://github.com/trycua/cua/commit/7585f27c84447d683fd3c491693f85fcee185820))
+
+## [0.31.9](https://github.com/trycua/cua/compare/cua-sdk-v0.31.8...cua-sdk-v0.31.9) (2026-12-01)
+
+
+### Bug Fixes
+
+* **spaces:** release keys the viewer holds on a Space when it loses focus ([#8954](https://github.com/trycua/cua/issues/8954)) ([5fe8e7e](https://github.com/trycua/cua/commit/5fe8e7e631021a3c17dbe225c0ee0ce028256173))
+
+## [0.31.8](https://github.com/trycua/cua/compare/cua-sdk-v0.31.7...cua-sdk-v0.31.8) (2026-12-01)
+
+
+### Bug Fixes
+
+* **cua-driver:** keep window ids above 2^53 exact over MCP ([#8942](https://github.com/trycua/cua/issues/8942)) ([5b66639](https://github.com/trycua/cua/commit/5b66639230c5d7680707ec24b8515ed272aeb12d))
+
+## [0.31.7](https://github.com/trycua/cua/compare/cua-sdk-v0.31.6...cua-sdk-v0.31.7) (2026-11-29)
+
+
+### Bug Fixes
+
+* **host:** roll back a first host setup that fails after registering ([#8879](https://github.com/trycua/cua/issues/8879)) ([e6c9f3c](https://github.com/trycua/cua/commit/e6c9f3cee5ae8eaff74909def7b0bad8c1cdc46d))
+
+## [0.31.6](https://github.com/trycua/cua/compare/cua-sdk-v0.31.5...cua-sdk-v0.31.6) (2026-11-29)
+
+
+### Bug Fixes
+
+* **host:** fail fast when host setup needs a TTY, and never prompt sign-in with --pair ([#8870](https://github.com/trycua/cua/issues/8870)) ([1ed3cd8](https://github.com/trycua/cua/commit/1ed3cd837e8bec3b46eab87d33df6cd68518b8b6))
+
+## [0.31.5](https://github.com/trycua/cua/compare/cua-sdk-v0.31.4...cua-sdk-v0.31.5) (2026-11-27)
+
+
+### Bug Fixes
+
+* **cua-agent-setup,cua-volume:** finish the Windows CI lane (CUA-4556) ([#8789](https://github.com/trycua/cua/issues/8789)) ([259a950](https://github.com/trycua/cua/commit/259a950c267f67f37022539d8c2283def0bd307d))
+
+## [0.31.4](https://github.com/trycua/cua/compare/cua-sdk-v0.31.3...cua-sdk-v0.31.4) (2026-11-27)
+
+
+### Bug Fixes
+
+* **ci:** clear the Windows test failures and show every failure in one run ([#8780](https://github.com/trycua/cua/issues/8780)) ([9aaed68](https://github.com/trycua/cua/commit/9aaed68f618d01ed7ab0080362adeef34e15cea5))
+
+## [0.31.3](https://github.com/trycua/cua/compare/cua-sdk-v0.31.2...cua-sdk-v0.31.3) (2026-11-27)
+
+
+### Bug Fixes
+
+* **cua-volume:** a write waits for a holder whose link is briefly down ([#8777](https://github.com/trycua/cua/issues/8777)) ([ebc4848](https://github.com/trycua/cua/commit/ebc48482f12e27a395dcc87491ef39df60cb69c8))
+
+## [0.31.2](https://github.com/trycua/cua/compare/cua-sdk-v0.31.1...cua-sdk-v0.31.2) (2026-11-27)
+
+
+### Bug Fixes
+
+* **ci:** make the cua SDK workflow finish and pass on main ([#8765](https://github.com/trycua/cua/issues/8765)) ([16dc4e3](https://github.com/trycua/cua/commit/16dc4e377940baf38ce6ee5606478103eba8c5fd))
+
+## [0.31.1](https://github.com/trycua/cua/compare/cua-sdk-v0.31.0...cua-sdk-v0.31.1) (2026-11-25)
+
+
+### Performance Improvements
+
+* **cua-sdk:** link the cua SDK release binaries with fat LTO to slow PyPI project growth ([#8715](https://github.com/trycua/cua/issues/8715)) ([53a43ed](https://github.com/trycua/cua/commit/53a43edb4e3b0b194d1f139e7ef942009eea935b))
+
+## [0.31.0](https://github.com/trycua/cua/compare/cua-sdk-v0.30.1...cua-sdk-v0.31.0) (2026-11-21)
+
+
+### Features
+
+* **cua-vmm:** Linux runtime in a Hyper-V VM on Windows without WSL 2 ([#8417](https://github.com/trycua/cua/issues/8417)) ([e1209b5](https://github.com/trycua/cua/commit/e1209b5ac48ac6ed9890871965b49150544e9b88))
+
+## [0.30.1](https://github.com/trycua/cua/compare/cua-sdk-v0.30.0...cua-sdk-v0.30.1) (2026-11-21)
+
+
+### Bug Fixes
+
+* **cua-vmm:** pin runtime-gvisor 0.1.0-rc2 (the amd64 disk boots on Hyper-V) ([#8414](https://github.com/trycua/cua/issues/8414)) ([37123d2](https://github.com/trycua/cua/commit/37123d250f351fb03ea03c6adfb53ec7492f0237))
+
+## [0.30.0](https://github.com/trycua/cua/compare/cua-sdk-v0.29.4...cua-sdk-v0.30.0) (2026-11-20)
+
+
+### Features
+
+* **spaces:** send Super from the right ⌘ to Linux and Windows Spaces ([#8236](https://github.com/trycua/cua/issues/8236)) ([711bb76](https://github.com/trycua/cua/commit/711bb769f2a6162e723257b878d76a218877ebd2))
+
+## [0.29.4](https://github.com/trycua/cua/compare/cua-sdk-v0.29.3...cua-sdk-v0.29.4) (2026-11-20)
+
+
+### Bug Fixes
+
+* **cua-host:** set the Windows host up over SSH, and say when nothing will start it after a restart ([#8274](https://github.com/trycua/cua/issues/8274)) ([3770bdb](https://github.com/trycua/cua/commit/3770bdb67a2638b3b6f0b64c112e7f51ccb77312))
+
+## [0.29.3](https://github.com/trycua/cua/compare/cua-sdk-v0.29.2...cua-sdk-v0.29.3) (2026-11-20)
+
+
+### Bug Fixes
+
+* **deps:** python security bumps (Twisted, pypdf, filelock, virtualenv, litellm, transformers, pyasn1, GitPython, fsspec, joserfc, black, langgraph-sdk) ([#8312](https://github.com/trycua/cua/issues/8312)) ([ee59258](https://github.com/trycua/cua/commit/ee592588b4a6ff6fc8ea929a4354dcb62c64076f))
+
+## [0.29.2](https://github.com/trycua/cua/compare/cua-sdk-v0.29.1...cua-sdk-v0.29.2) (2026-11-20)
+
+
+### Bug Fixes
+
+* **deps:** js security bumps (52 Dependabot alerts) ([#8313](https://github.com/trycua/cua/issues/8313)) ([38d718e](https://github.com/trycua/cua/commit/38d718e66565ec7a4490ff9dd63caee39ff157a2))
+
+## [0.29.1](https://github.com/trycua/cua/compare/cua-sdk-v0.29.0...cua-sdk-v0.29.1) (2026-11-20)
+
+
+### Bug Fixes
+
+* **deps:** bump aiohttp to 3.14.5 (44 Dependabot alerts) ([#8309](https://github.com/trycua/cua/issues/8309)) ([006c897](https://github.com/trycua/cua/commit/006c897412aef0820e43a67beab8fe262a4a9886))
+
+## [0.29.0](https://github.com/trycua/cua/compare/cua-sdk-v0.28.6...cua-sdk-v0.29.0) (2026-11-20)
+
+
+### Features
+
+* **spaces:** stream direct Spaces over the advertised QUIC media endpoint ([#8083](https://github.com/trycua/cua/issues/8083)) ([ecde561](https://github.com/trycua/cua/commit/ecde5618f7d20cff7fb66a6c2ce0dba16a473c55))
+
+## [0.28.6](https://github.com/trycua/cua/compare/cua-sdk-v0.28.5...cua-sdk-v0.28.6) (2026-11-19)
+
+
+### Bug Fixes
+
+* **cua-vmm:** wait for a starting container engine, name and retry its failed pings ([#8241](https://github.com/trycua/cua/issues/8241)) ([fd4e019](https://github.com/trycua/cua/commit/fd4e01991b42350dc8cf0e807c9f211ada44e0bd))
+
+## [0.28.5](https://github.com/trycua/cua/compare/cua-sdk-v0.28.4...cua-sdk-v0.28.5) (2026-11-19)
+
+
+### Bug Fixes
+
+* **spaces:** deliver agent messages once ([#8218](https://github.com/trycua/cua/issues/8218)) ([a88ded9](https://github.com/trycua/cua/commit/a88ded951c5e66285bc788b75fddc1c1cdff5eb0))
+
+## [0.28.4](https://github.com/trycua/cua/compare/cua-sdk-v0.28.3...cua-sdk-v0.28.4) (2026-11-19)
+
+
+### Bug Fixes
+
+* **spaces:** send the Mac clipboard on paste in the native viewer ([#8145](https://github.com/trycua/cua/issues/8145)) ([54312cf](https://github.com/trycua/cua/commit/54312cfce862d13a57f0c28851bd399e261c8e70))
+
+## [0.28.3](https://github.com/trycua/cua/compare/cua-sdk-v0.28.2...cua-sdk-v0.28.3) (2026-11-18)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** probe hardware encoders off the GetCapabilities path ([#8161](https://github.com/trycua/cua/issues/8161)) ([9346cab](https://github.com/trycua/cua/commit/9346cabc2e0614a2ec9d9b629ab0db39b44db4bb))
+
+## [0.28.2](https://github.com/trycua/cua/compare/cua-sdk-v0.28.1...cua-sdk-v0.28.2) (2026-11-17)
+
+
+### Bug Fixes
+
+* **packaging:** ship LICENSE files in Python distributions ([#8056](https://github.com/trycua/cua/issues/8056)) ([be4ba4b](https://github.com/trycua/cua/commit/be4ba4ba8250e127aebc053b6450eb57710f40d5))
+
+## [0.28.1](https://github.com/trycua/cua/compare/cua-sdk-v0.28.0...cua-sdk-v0.28.1) (2026-11-17)
+
+
+### Bug Fixes
+
+* **spaces:** keep a deleted prepared agent home removed ([#7979](https://github.com/trycua/cua/issues/7979)) ([59debb5](https://github.com/trycua/cua/commit/59debb541b94da819fb94869a3cabdec2f7f08b7))
+
+## [0.28.0](https://github.com/trycua/cua/compare/cua-sdk-v0.27.7...cua-sdk-v0.28.0) (2026-11-16)
+
+
+### Features
+
+* **spaces:** delete one or all notifications, and prune old read ones ([#7396](https://github.com/trycua/cua/issues/7396)) ([5fe2ca9](https://github.com/trycua/cua/commit/5fe2ca9a4715469a467c65e04ce7ca0a7b44a64d))
+
+
+### Bug Fixes
+
+* **agents:** install Hermes dependencies in macOS spaces ([#7978](https://github.com/trycua/cua/issues/7978)) ([a090ad5](https://github.com/trycua/cua/commit/a090ad5f5e7f3333b0c5649ff96ea1e34c607ac5))
+* **cua-cli:** say containers accept --network none under the Secure default ([#7990](https://github.com/trycua/cua/issues/7990)) ([3a0b44f](https://github.com/trycua/cua/commit/3a0b44fc40504ed146ff98dc06ced0d767d936b0))
+* **cua-sdk:** check image-pull free space on the engine's data root ([#7989](https://github.com/trycua/cua/issues/7989)) ([0efaeeb](https://github.com/trycua/cua/commit/0efaeeb15e4e0324c417c45ed9a31f0d9b802414))
+* **cua-sdk:** keep HTTP MCP reply waits cancellable ([#7980](https://github.com/trycua/cua/issues/7980)) ([d735f38](https://github.com/trycua/cua/commit/d735f383d43a2abecc100c08be23c4540f4cba95))
+* **cua-spaces:** compile with reduced feature sets ([#4846](https://github.com/trycua/cua/issues/4846)) ([c871171](https://github.com/trycua/cua/commit/c8711718ebc2f4aad364caf3daed74631deab5fa))
+
+## [0.27.7](https://github.com/trycua/cua/compare/cua-sdk-v0.27.6...cua-sdk-v0.27.7) (2026-11-15)
+
+
+### Bug Fixes
+
+* **cua-cli:** two fixes re-landed from [#6199](https://github.com/trycua/cua/issues/6199) and [#6230](https://github.com/trycua/cua/issues/6230) ([#7864](https://github.com/trycua/cua/issues/7864)) ([a49f60a](https://github.com/trycua/cua/commit/a49f60ae8a106735e2568f9f54594e830c2af816))
+* **cua-daemon:** name a digest-pinned Lume image's digest once and check what Lume pulled ([#7868](https://github.com/trycua/cua/issues/7868)) ([b729604](https://github.com/trycua/cua/commit/b729604b0fab2a926ea47603784e78938e8c7702))
+* **spaces:** pass saved custom endpoints to persistent agents ([#7417](https://github.com/trycua/cua/issues/7417)) ([7b3a88d](https://github.com/trycua/cua/commit/7b3a88d6752a039cd077510ce02cd98591c8e23b))
+
+## [0.27.6](https://github.com/trycua/cua/compare/cua-sdk-v0.27.5...cua-sdk-v0.27.6) (2026-11-15)
+
+
+### Bug Fixes
+
+* **teleport:** copy browser databases data-only (macOS 27 EPERM) ([#4844](https://github.com/trycua/cua/issues/4844)) ([b1632d3](https://github.com/trycua/cua/commit/b1632d30af832a7572288007bca63a34842f4da7))
+
+## [0.27.5](https://github.com/trycua/cua/compare/cua-sdk-v0.27.4...cua-sdk-v0.27.5) (2026-11-14)
+
+
+### Bug Fixes
+
+* **cua-agent-setup:** bundle the cua-driver skill from its release source ([#7774](https://github.com/trycua/cua/issues/7774)) ([6fc85a5](https://github.com/trycua/cua/commit/6fc85a57b4052f22261a5d62e494fef14798e60d))
+
 ## [0.27.4](https://github.com/trycua/cua/compare/cua-sdk-v0.27.3...cua-sdk-v0.27.4) (2026-11-13)
 
 

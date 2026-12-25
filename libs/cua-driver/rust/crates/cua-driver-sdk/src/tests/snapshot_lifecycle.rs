@@ -141,7 +141,6 @@ fn driver_with_tools(register: fn(&mut ToolRegistry)) -> Arc<CuaDriver> {
         },
         host_owns_permission_ux: false,
         host_bundle_id: None,
-        claude_code_compatibility: false,
         prepare_desktop_environment: false,
         register_host_tools: Some(register),
         authorization_host: None,
@@ -275,10 +274,10 @@ async fn sdk_cancelled_capture_does_not_publish_after_shutdown() {
 mod native {
     use super::*;
     use crate::DriverBackend;
-    use core_foundation::base::{CFGetRetainCount, CFRetain, CFTypeRef, TCFType};
+    use core_foundation::base::{CFGetRetainCount, CFTypeRef, TCFType};
     use core_foundation::string::CFString;
     use cua_driver_core::snapshot_store::current_runtime_store;
-    use platform_macos::ax::snapshot::{AxSnapshot, Snapshots};
+    use platform_macos::ax::snapshot::{AxSnapshot, RetainedElement, Snapshots};
 
     thread_local! {
         static NEXT_STATE: RefCell<Option<(usize, u32, Option<String>)>> = const { RefCell::new(None) };
@@ -312,13 +311,10 @@ mod native {
             let mut next = next.borrow_mut();
             let (ptr, windows, oldest) = next.as_mut().unwrap();
             for window in 0..*windows {
-                unsafe { CFRetain(*ptr as CFTypeRef) };
                 let id = cache.publish(
                     731_348,
                     u64::from(window),
-                    AxSnapshot {
-                        elements: vec![*ptr],
-                    },
+                    AxSnapshot::from_handles(vec![unsafe { RetainedElement::retain(*ptr) }]),
                 );
                 if window == 0 {
                     *oldest = Some(token_for(id, 0));

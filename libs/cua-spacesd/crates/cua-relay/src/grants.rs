@@ -34,6 +34,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::directory::Role;
 use crate::oidc::Identity;
+use crate::persist::{Durable, StateFile};
 use crate::storage::{store, Storage};
 
 /// Longest a machine-minted ticket can live (spacesd's `MAX_TICKET_TTL`, a
@@ -193,10 +194,7 @@ pub fn parse_ticket(ticket: &str) -> Option<TicketInfo> {
 /// `cua_proto::metadata::ENV_AUTHORIZATION`).
 pub const VIEWER_TICKET_HEADER: &str = "x-cua-env-authorization";
 
-/// The viewer ticket in `x-cua-env-authorization: Bearer v1.<claims>.<sig>`,
-/// if that header holds a ticket (a machine's static token never looks
-/// like one). The machine checks its signature, scope and expiry.
-pub fn header_ticket_any(headers: &axum::http::HeaderMap) -> Option<String> {
+fn bearer_tickets(headers: &axum::http::HeaderMap) -> impl Iterator<Item = &str> {
     headers
         .get_all(VIEWER_TICKET_HEADER)
         .iter()
@@ -205,36 +203,41 @@ pub fn header_ticket_any(headers: &axum::http::HeaderMap) -> Option<String> {
             let (scheme, rest) = v.split_once(' ')?;
             scheme.eq_ignore_ascii_case("bearer").then(|| rest.trim())
         })
-        .find(|t| t.starts_with("v1.") && parse_ticket(t).is_some())
-        .map(str::to_owned)
+        .filter(|t| t.starts_with("v1.") && parse_ticket(t).is_some())
+}
+
+/// The viewer ticket in `x-cua-env-authorization: Bearer v1.<claims>.<sig>`,
+/// if that header holds a ticket (a machine's static token never looks
+/// like one). The machine checks its signature, scope and expiry.
+pub fn header_ticket_any(headers: &axum::http::HeaderMap) -> Option<String> {
+    bearer_tickets(headers).next().map(str::to_owned)
 }
 
 /// [`header_ticket_any`] for a relay with phone support on: only a viewer
 /// ticket that has not expired and is of a sane size (a machine's static
 /// token never looks like one). The machine checks its signature.
 pub fn header_ticket(headers: &axum::http::HeaderMap) -> Option<String> {
-    headers
-        .get_all(VIEWER_TICKET_HEADER)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .filter_map(|v| {
-            let (scheme, rest) = v.split_once(' ')?;
-            scheme.eq_ignore_ascii_case("bearer").then(|| rest.trim())
-        })
-        .find(|t| {
-            t.starts_with("v1.") && parse_ticket(t).is_some() && viewer_ticket_live(t, now_ms())
-        })
+    bearer_tickets(headers)
+        .find(|t| viewer_ticket_live(t, now_ms()))
         .map(str::to_owned)
+}
+
+/// Extracts the ticket from a single `Sec-WebSocket-Protocol` token
+/// (`cua.ticket.<ticket>` or legacy `rcdp.v2.ticket.<ticket>`), ignoring empty
+/// values and tokens containing ASCII whitespace or control characters.
+pub fn subprotocol_ticket(protocol: &str) -> Option<&str> {
+    let protocol = protocol.trim_matches([' ', '\t']);
+    protocol
+        .strip_prefix("cua.ticket.")
+        .or_else(|| protocol.strip_prefix("rcdp.v2.ticket."))
+        .filter(|t| !t.is_empty() && !t.bytes().any(|b| b <= 0x20 || b == 0x7f))
 }
 
 /// Every ticket a request carries: the `ticket` query parameter,
 /// `cua.ticket.` / legacy `rcdp.v2.ticket.` WebSocket subprotocols and the
 /// viewer's `x-cua-env-authorization` bearer.
 pub fn tickets_in(uri: &axum::http::Uri, headers: &axum::http::HeaderMap) -> Vec<String> {
-    let mut found = Vec::new();
-    if let Some(t) = header_ticket_any(headers) {
-        found.push(t);
-    }
+    let mut found: Vec<String> = bearer_tickets(headers).map(str::to_owned).collect();
     for pair in uri.query().unwrap_or("").split('&') {
         if let Some(v) = pair.strip_prefix("ticket=") {
             found.push(percent_decode(v));
@@ -242,11 +245,8 @@ pub fn tickets_in(uri: &axum::http::Uri, headers: &axum::http::HeaderMap) -> Vec
     }
     for value in headers.get_all(axum::http::header::SEC_WEBSOCKET_PROTOCOL) {
         let Ok(value) = value.to_str() else { continue };
-        for protocol in value.split(',').map(str::trim) {
-            if let Some(t) = protocol
-                .strip_prefix("cua.ticket.")
-                .or_else(|| protocol.strip_prefix("rcdp.v2.ticket."))
-            {
+        for protocol in value.split(',') {
+            if let Some(t) = subprotocol_ticket(protocol) {
                 found.push(t.to_owned());
             }
         }
@@ -272,7 +272,7 @@ fn percent_decode(value: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 struct State {
     #[serde(default)]
     seen: BTreeMap<String, BTreeMap<String, Seen>>,
@@ -283,10 +283,6 @@ struct State {
     /// cannot be valid any more, without keeping the id itself.
     #[serde(default)]
     erased: BTreeMap<String, u64>,
-    /// The last write failed: the next change writes the file again even
-    /// when it would not on its own.
-    #[serde(skip)]
-    unsaved: bool,
 }
 
 impl State {
@@ -307,7 +303,8 @@ impl State {
 /// The store (see the module docs).
 #[derive(Default)]
 pub struct Grants {
-    path: Option<PathBuf>,
+    /// The grants file, written off the request path.
+    file: StateFile,
     state: Mutex<State>,
     /// Where write failures are counted and reported.
     storage: Arc<Storage>,
@@ -335,7 +332,7 @@ impl Grants {
         };
         state.prune(now_ms());
         Ok(Self {
-            path: Some(path),
+            file: StateFile::new(Some(path), store::GRANTS, storage.clone()),
             state: Mutex::new(state),
             storage,
         })
@@ -347,33 +344,28 @@ impl Grants {
         self.storage.store_ok(store::GRANTS)
     }
 
-    /// Writes the grants file: compact JSON streamed to a temp file that
-    /// replaces it. A failed write is counted and logged (store `grants` on
+    /// Queues the grants file's new content (compact JSON, streamed by the
+    /// writer thread to a temp file that replaces it); never blocks on the
+    /// disk. A failed write is counted and logged (store `grants` on
     /// `/readyz` and `/metrics`, `state persist failed`) and retried with
     /// the next change. Nothing is rolled back: a revoke mark is enforced
     /// from memory either way (dropping it would let the old tickets
     /// through again); what a failed write risks is only that a restart
     /// before the next successful one forgets it.
-    fn persist(&self, state: &mut State) {
-        let _ = self.persist_result(state);
+    /// Waits until every change so far is written (tests).
+    #[cfg(test)]
+    fn flush(&self) {
+        assert!(self.file.flush_blocking(std::time::Duration::from_secs(10)));
     }
 
-    /// [`Self::persist`], returning the write's outcome.
-    fn persist_result(&self, state: &mut State) -> std::io::Result<()> {
-        let Some(path) = &self.path else {
-            return Ok(());
-        };
-        let written = (|| {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            crate::assertion::write_private_with(path, |out| {
-                serde_json::to_writer(&mut *out, &*state).map_err(std::io::Error::other)
-            })
-        })();
-        self.storage.record(store::GRANTS, &written);
-        state.unsaved = written.is_err();
-        written
+    fn persist(&self, state: &State) -> Durable {
+        if !self.file.is_persisted() {
+            return Durable::ready();
+        }
+        let snapshot = state.clone();
+        self.file.replace(move |out| {
+            serde_json::to_writer(&mut *out, &snapshot).map_err(std::io::Error::other)
+        })
     }
 
     /// Emails the seen rows hold for `account`.
@@ -395,41 +387,44 @@ impl Grants {
     /// horizon) so tickets minted for it before now stay refused. Returns
     /// the rows removed. The file is rewritten every call, so a retry after
     /// a failed write finishes the job.
-    pub fn erase_account(&self, account: &str, emails: &[String]) -> std::io::Result<usize> {
-        let mut state = self.state.lock().expect("grants");
-        let mut rows = 0;
-        let mut users: BTreeSet<String> = BTreeSet::from([account.to_owned()]);
-        for machine in state.seen.values_mut() {
-            machine.retain(|user, s| {
-                let mine = user == account
-                    || s.account == account
-                    || s.email
-                        .as_deref()
-                        .is_some_and(|e| emails.iter().any(|m| m.eq_ignore_ascii_case(e)));
-                if mine {
-                    users.insert(user.clone());
-                    rows += 1;
-                }
-                !mine
-            });
-        }
-        for machine in state.revoked.values_mut() {
-            machine.retain(|user, _| {
-                let mine = user == account || users.contains(user);
-                rows += usize::from(mine);
-                !mine
-            });
-        }
-        state.seen.retain(|_, u| !u.is_empty());
-        state.revoked.retain(|_, u| !u.is_empty());
-        if rows > 0 {
-            let at = now_ms();
-            for user in &users {
-                state.erased.insert(digest_hex(user), at);
+    pub async fn erase_account(&self, account: &str, emails: &[String]) -> std::io::Result<usize> {
+        let (written, rows) = {
+            let mut state = self.state.lock().expect("grants");
+            let mut rows = 0;
+            let mut users: BTreeSet<String> = BTreeSet::from([account.to_owned()]);
+            for machine in state.seen.values_mut() {
+                machine.retain(|user, s| {
+                    let mine = user == account
+                        || s.account == account
+                        || s.email
+                            .as_deref()
+                            .is_some_and(|e| emails.iter().any(|m| m.eq_ignore_ascii_case(e)));
+                    if mine {
+                        users.insert(user.clone());
+                        rows += 1;
+                    }
+                    !mine
+                });
             }
-        }
-        state.prune(now_ms());
-        self.persist_result(&mut state)?;
+            for machine in state.revoked.values_mut() {
+                machine.retain(|user, _| {
+                    let mine = user == account || users.contains(user);
+                    rows += usize::from(mine);
+                    !mine
+                });
+            }
+            state.seen.retain(|_, u| !u.is_empty());
+            state.revoked.retain(|_, u| !u.is_empty());
+            if rows > 0 {
+                let at = now_ms();
+                for user in &users {
+                    state.erased.insert(digest_hex(user), at);
+                }
+            }
+            state.prune(now_ms());
+            (self.persist(&state), rows)
+        };
+        written.await?;
         Ok(rows)
     }
 
@@ -478,9 +473,9 @@ impl Grants {
             .is_some_and(|mark| old.as_ref().is_none_or(|o| o.at <= mark.at));
         let users = state.seen.entry(machine.to_owned()).or_default();
         users.insert(who.user.clone(), next);
-        if changed || first_since_mark || state.unsaved {
+        if changed || first_since_mark || !self.file.last_ok() {
             state.prune(now_ms());
-            self.persist(&mut state);
+            self.persist(&state).detach();
         }
     }
 
@@ -523,7 +518,7 @@ impl Grants {
         let mut state = self.state.lock().expect("grants");
         if let Some(s) = state.seen.get_mut(machine).and_then(|u| u.get_mut(user)) {
             s.role = role;
-            self.persist(&mut state);
+            self.persist(&state).detach();
         }
     }
 
@@ -563,7 +558,7 @@ impl Grants {
             }
         }
         state.prune(now_ms());
-        self.persist(&mut state);
+        self.persist(&state).detach();
     }
 }
 
@@ -647,6 +642,46 @@ mod tests {
             tickets_in(&uri, &headers),
             vec!["v1.a.b.c", "v1.d.e", "v1.f.g"]
         );
+        assert_eq!(subprotocol_ticket("cua.live.v1"), None);
+        assert_eq!(subprotocol_ticket("cua.ticket."), None);
+        assert_eq!(subprotocol_ticket("cua.ticket.   "), None);
+        assert_eq!(subprotocol_ticket("rcdp.v2.ticket."), None);
+        assert_eq!(subprotocol_ticket("x-cua.ticket.v1.a.b"), None);
+        assert_eq!(subprotocol_ticket("cua.ticket.v1.a.b"), Some("v1.a.b"));
+        assert_eq!(subprotocol_ticket("  cua.ticket.v1.a.b  "), Some("v1.a.b"));
+        assert_eq!(
+            subprotocol_ticket("\trcdp.v2.ticket.v1.a.b\t"),
+            Some("v1.a.b")
+        );
+        for bad in [
+            "cua.ticket. v1.a.b",
+            "cua.ticket.v1.a b",
+            "cua.ticket.v1.a\tb",
+            "cua.ticket.v1.a\nb",
+            "cua.ticket.v1.a\rb",
+            "cua.ticket.v1.a.b\r\n",
+            "\ncua.ticket.v1.a.b",
+            "cua.ticket.v1.a\x00b",
+            "cua.ticket.v1.a\x1fb",
+            "cua.ticket.v1.a\x7fb",
+            "rcdp.v2.ticket.v1.a b",
+            "rcdp.v2.ticket.v1.a\x7f",
+        ] {
+            assert_eq!(subprotocol_ticket(bad), None, "{bad:?}");
+        }
+        // Multiple x-cua-env-authorization bearer tickets are all collected.
+        let t1 = ticket("ada", Some(1));
+        let t2 = ticket("bob", Some(2));
+        let mut multi = axum::http::HeaderMap::new();
+        multi.append(
+            VIEWER_TICKET_HEADER,
+            format!("Bearer {t1}").parse().unwrap(),
+        );
+        multi.append(
+            VIEWER_TICKET_HEADER,
+            format!("Bearer {t2}").parse().unwrap(),
+        );
+        assert_eq!(tickets_in(&"/media".parse().unwrap(), &multi), vec![t1, t2]);
     }
 
     #[test]
@@ -713,6 +748,7 @@ mod tests {
         g.record("m", &who("bob"), Role::Shared, now);
         g.revoke("m", "bob", 2, None, now);
         g.record("m", &who("old"), Role::Viewer, now - TICKET_HORIZON_MS - 1);
+        g.flush();
         let g = Grants::open(path).unwrap();
         assert!(
             g.lookup("m", "bob").1.is_some(),
@@ -733,10 +769,12 @@ mod tests {
         let g = Grants::open_with(path.clone(), storage.clone()).unwrap();
         let now = now_ms();
         g.record("m", &who("bob"), Role::Shared, now);
+        g.flush();
         let raw = std::fs::read_to_string(&path).unwrap();
         assert!(!raw.contains('\n'), "compact JSON: {raw}");
         std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o500)).unwrap();
         g.revoke("m", "bob", 2, None, now + 1);
+        g.flush();
         std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
         // The revoke holds in memory either way.
         assert!(g.revoked_since("m", "bob", now + 1));
@@ -759,6 +797,7 @@ mod tests {
             g.record("m", &who("carol"), Role::Shared, now + 2);
             g.record("m", &who("carol"), Role::Shared, now + 3);
         }
+        g.flush();
         assert!(g.writes_ok());
         assert!(
             Grants::open(path).unwrap().lookup("m", "bob").1.is_some(),

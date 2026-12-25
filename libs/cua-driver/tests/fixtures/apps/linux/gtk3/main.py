@@ -22,7 +22,7 @@ import os
 import gi
 
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gtk, Gdk  # noqa: E402
+from gi.repository import Gtk, Gdk, GLib  # noqa: E402
 
 
 def aid(widget, name):
@@ -79,6 +79,8 @@ class HarnessWindow(Gtk.Window):
         window_item.set_submenu(window_menu)
         menubar.append(window_item)
         root.pack_start(menubar, False, False, 0)
+        if os.environ.get("CUA_GTK3_DRAG_ROWS") == "1":
+            self.add_drag_rows(root)
 
         # ── counter ───────────────────────────────────────────────────────
         self.counter_label = Gtk.Label(label="counter=0", xalign=0)
@@ -112,6 +114,8 @@ class HarnessWindow(Gtk.Window):
         self.entry = aid(Gtk.Entry(), "txt-input")
         self.entry.set_placeholder_text("type here")
         self.entry.connect("changed", self.on_entry_changed)
+        if os.environ.get("CUA_GTK3_DELAYED_PROMPT") == "1":
+            self.entry.connect("changed", self.schedule_prompt)
         root.pack_start(self.entry, False, False, 0)
         self.mirror = Gtk.Label(label="mirror=", xalign=0)
         root.pack_start(self.mirror, False, False, 0)
@@ -191,21 +195,10 @@ class HarnessWindow(Gtk.Window):
         self.selection_status = Gtk.Label(label="selection=none", xalign=0)
         root.pack_start(self.selection_status, False, False, 0)
 
-        # ── context_menu ──────────────────────────────────────────────────
-        section(root, "context menu")
-        self.ctx = aid(Gtk.Button(label="Right-click for context menu"), "btn-context")
-        self.ctx.connect("button-press-event", self.on_ctx_press)
-        root.pack_start(self.ctx, False, False, 0)
-        self.ctx_status = Gtk.Label(label="menu_action=none", xalign=0)
-        root.pack_start(self.ctx_status, False, False, 0)
-        self.menu = Gtk.Menu()
-        for lbl in ("Cut", "Copy", "Paste"):
-            mi = Gtk.MenuItem(label=lbl)
-            mi.connect("activate", self.on_ctx_item, lbl)
-            self.menu.append(mi)
-        self.menu.show_all()
-
         # ── scroll_target (tall scrollable region) ────────────────────────
+        # PX scroll cells aim at this viewport, so it must stay inside the
+        # default 720 px content height. Sections after it are reached
+        # through AT-SPI or the outer scroller.
         section(root, "scroll-tall")
         inner = aid(Gtk.ScrolledWindow(), "scroll-tall")
         inner.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
@@ -225,6 +218,20 @@ class HarnessWindow(Gtk.Window):
         self.scroll_status = Gtk.Label(label="scroll_offset=0", xalign=0)
         root.pack_start(self.scroll_status, False, False, 0)
         inner.get_vadjustment().connect("value-changed", self.on_scroll)
+
+        # ── context_menu ──────────────────────────────────────────────────
+        section(root, "context menu")
+        self.ctx = aid(Gtk.Button(label="Right-click for context menu"), "btn-context")
+        self.ctx.connect("button-press-event", self.on_ctx_press)
+        root.pack_start(self.ctx, False, False, 0)
+        self.ctx_status = Gtk.Label(label="menu_action=none", xalign=0)
+        root.pack_start(self.ctx_status, False, False, 0)
+        self.menu = Gtk.Menu()
+        for lbl in ("Cut", "Copy", "Paste"):
+            mi = Gtk.MenuItem(label=lbl)
+            mi.connect("activate", self.on_ctx_item, lbl)
+            self.menu.append(mi)
+        self.menu.show_all()
 
         # ── popover ───────────────────────────────────────────────────────
         section(root, "popover")
@@ -253,6 +260,61 @@ class HarnessWindow(Gtk.Window):
     def on_reset(self, *_):
         self.counter = 0
         self.counter_label.set_text("counter=0")
+
+    def add_drag_rows(self, root):
+        # Exercise GTK's Xdnd selection transfer, including the drop callback.
+        rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        first, second = (Gtk.Button(label=name) for name in ("First", "Second"))
+        for row in (first, second):
+            row.set_size_request(-1, 68)
+            rows.pack_start(row, False, False, 0)
+        targets = [Gtk.TargetEntry.new("text/plain", Gtk.TargetFlags.SAME_APP, 0)]
+        second.drag_source_set(Gdk.ModifierType.BUTTON1_MASK, targets, Gdk.DragAction.COPY)
+        first.drag_dest_set(Gtk.DestDefaults.ALL, targets, Gdk.DragAction.COPY)
+        status = Gtk.Label(label="order=First,Second")
+        starts = drops = 0
+
+        def begin(*_):
+            nonlocal starts
+            starts += 1
+
+        def receive(_, context, x, y, data, info, timestamp):
+            nonlocal drops
+            drops += 1
+            valid = data.get_text() == second.get_label()
+            if valid:
+                rows.reorder_child(second, 0)
+            order = ",".join(row.get_label() for row in rows.get_children())
+            status.set_text(f"order={order} starts={starts} drops={drops}")
+            Gtk.drag_finish(context, valid, False, timestamp)
+
+        second.connect("drag-begin", begin)
+        second.connect("drag-data-get", lambda w, ctx, data, *_: data.set_text(w.get_label(), -1))
+        first.connect("drag-data-received", receive)
+        root.pack_start(rows, False, False, 0)
+        root.pack_start(status, False, False, 0)
+
+    def schedule_prompt(self, entry):
+        entry.disconnect_by_func(self.schedule_prompt)
+        GLib.timeout_add(250, self.show_prompt)
+
+    def show_prompt(self):
+        # Opening a cold dialog can block the GTK main loop after the
+        # timer fires. Keep both stages inside the stacking oracle.
+        GLib.usleep(250_000)
+        dialog = Gtk.Dialog(title="Review changes", transient_for=self, modal=True)
+        dialog.set_focus_on_map(False)
+        dialog.add_button("Keep private", Gtk.ResponseType.REJECT)
+        dialog.add_button("Share", Gtk.ResponseType.ACCEPT)
+
+        def answer(widget, response):
+            private = response == Gtk.ResponseType.REJECT
+            self.mirror.set_text(f"private={private} value={self.entry.get_text()}")
+            widget.destroy()
+
+        dialog.connect("response", answer)
+        dialog.show_all()
+        return GLib.SOURCE_REMOVE
 
     def on_entry_changed(self, entry):
         self.mirror.set_text(f"mirror={entry.get_text()}")

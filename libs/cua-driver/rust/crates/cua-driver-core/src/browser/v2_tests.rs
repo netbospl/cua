@@ -1,96 +1,50 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! End-to-end tests for the v2 DOM-ref slice against a deterministic
-//! mock CDP endpoint: composed shadow DOM, same-process iframes,
-//! capability-tested OOPIFs with containment, frame/document identity
-//! revalidation, navigation invalidation, and unproven-capability
-//! omission/refusal.
+//! Preparation, binding and tab commands against a deterministic CDP endpoint.
 
-use std::io::Cursor;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex as StdMutex,
 };
 
 use async_trait::async_trait;
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
 use serde_json::{json, Value};
 
-use crate::action_record::ActionExecutionRecord;
-use crate::protocol::{Content, ToolResult};
+use crate::protocol::ToolResult;
 use crate::tool::Tool;
 
 use super::engine::BrowserEngine;
 use super::mock_cdp::{MockCdpServer, MockEvent, MockHandler, MockReply};
 use super::platform::{
-    BrowserConsentOutcome, BrowserConsentRequest, BrowserPlatform, ExistingProfileSetupOutcome,
-    ExistingProfileSetupRequest, PrepareAction, PrepareOutcome, PrepareRequest,
+    BrowserConsentOutcome, BrowserConsentRequest, BrowserForegroundWatch, BrowserPlatform,
+    ExistingProfileSetupOutcome, ExistingProfileSetupRequest, PrepareAction, PrepareOutcome,
+    PrepareRequest,
 };
-use super::pointer::BrowserPointerTool;
 use super::refusal::BrowserRefusal;
 use super::tools::{
-    browser_protected_resource_scope, BrowserClickTool, BrowserDialogTool, BrowserNavigateTool,
-    BrowserPrepareTool, BrowserSelectTool, BrowserTypeTool, GetBrowserStateTool,
+    browser_protected_resource_scope, BrowserCdpTool, BrowserPrepareTool, GetBrowserStateTool,
 };
 use super::types::{
     BrowserClassification, BrowserEngineFamily, BrowserProcessRole, BrowserProduct,
     EndpointOwnershipMethod, EndpointOwnershipProof, EndpointTransport, NativeOwnershipMethod,
-    NativeOwnershipProof, NativeWindowInfo, OwnedEndpoint, ProcessFingerprint, Rect,
+    NativeOwnershipProof, NativeTitleShape, NativeWindowInfo, OwnedEndpoint, ProcessFingerprint,
+    Rect,
 };
 
 // ── Scripted Chromium fixture ────────────────────────────────────────────────
 
-/// Mutable knobs + a call log, shared between the mock handler and the
-/// test body. Tests flip loaders/capabilities mid-run to simulate
-/// navigations, frame removal, and capability regression.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(super) struct FixtureState {
     pub(super) endpoint_responses:
         std::collections::VecDeque<Result<Option<OwnedEndpoint>, BrowserRefusal>>,
     pub(super) endpoint_discovery_count: usize,
-    oopif_supported: bool,
-    oopif_present: bool,
     emit_rogue_attach: bool,
+    pdf_viewer: bool,
     main_url: String,
-    main_loader: String,
-    iframe_loader: String,
-    oopif_loader: String,
     tab_sessions: u64,
     oopif_sessions: u64,
-    fail_key_down_after: Option<usize>,
-    completed_key_pairs: usize,
-    /// A synthetic `this.click()` opens a confirm() dialog: the mock emits
-    /// `Page.javascriptDialogOpening` and never answers the call.
-    click_opens_dialog: bool,
-    /// The renderer dropped its dialog without `Page.javascriptDialogClosed`
-    /// (a crash, a lost event): resolving it answers Chromium's
-    /// `No dialog is showing`.
-    dialog_vanished: bool,
-    /// The trusted mouse event (`mousePressed` or `mouseReleased`) that opens
-    /// a confirm() dialog. Like Chromium, the renderer then answers no input
-    /// or emulation command until it closes.
-    trusted_click_opens_dialog: Option<&'static str>,
-    renderer_blocked: bool,
-    /// Something outside the driver detaches the dialog's Page session on
-    /// the next attach. While `dialog_blocks_page`, the renderer cannot
-    /// answer `Page.enable` on the new session.
-    detach_dialog_session: bool,
-    dialog_blocks_page: bool,
-    /// Tab sessions that enabled the Page domain. Chromium reports a dialog
-    /// to each of them, not to the session whose call opened it.
     page_sessions: Vec<String>,
-    semantic_large_page: bool,
-    semantic_html_style: String,
-    semantic_full_dom_fails: bool,
-    semantic_full_dom_times_out: bool,
-    semantic_truncated_dom: bool,
-    screenshot_data: String,
-    viewport_css_width: f64,
-    viewport_css_height: f64,
-    tab_visible: bool,
-    select_outcome: Value,
     /// Extra page targets Chromium reports but cannot map to any browser
     /// window (`Browser.getWindowForTarget` → `-32000 Browser window not
     /// found`): an extension side panel, an offscreen document.
@@ -98,6 +52,11 @@ pub(super) struct FixtureState {
     /// Extra page targets living in the bound window, after T1 in the
     /// browser's `Target.getTargets` order.
     sibling_tabs: Vec<Value>,
+    native_peers: Option<Vec<NativeWindowInfo>>,
+    /// Fail the read-only prepare probe without closing the WebSocket.
+    fail_get_targets: bool,
+    silent_get_targets: bool,
+    probe_reply_ready: Option<Arc<tokio::sync::Notify>>,
     /// Drop the primary tab target T1 from `Target.getTargets`.
     omit_primary_target: bool,
     /// Make `Browser.getWindowForTarget` for T1 answer this CDP error.
@@ -105,395 +64,11 @@ pub(super) struct FixtureState {
     /// A page-owned JavaScript dialog is open in T1: `Page.enable` on a tab
     /// session announces it, and the renderer answers nothing else.
     dialog_open: bool,
-    /// `Page.enable` on a tab session never answers (a renderer blocked by a
-    /// dialog it has not yet announced).
-    page_enable_hangs: bool,
-    dom_click_changes_readback: bool,
-    /// A trusted `mouseReleased` changes the target's semantic readback.
-    trusted_click_changes_readback: bool,
-    dom_click_readback_available: bool,
-    /// `DOM.resolveNode` answers a CDP error.
-    resolve_node_fails: bool,
-    dom_click_stall_after: Option<usize>,
-    dom_click_generation: u64,
-    dom_click_focused: bool,
-    dom_click_reads_before_failure: Option<usize>,
-    /// Answer every post-snapshot semantic readback after this delay.
-    dom_click_readback_delay: Option<std::time::Duration>,
     /// Every incoming CDP call: (sessionId, method, params).
     calls: Vec<(Option<String>, String, Value)>,
 }
 
-impl Default for FixtureState {
-    fn default() -> Self {
-        Self {
-            endpoint_responses: Default::default(),
-            endpoint_discovery_count: 0,
-            oopif_supported: true,
-            oopif_present: true,
-            emit_rogue_attach: false,
-            main_url: "https://fixture.test/".into(),
-            windowless_targets: Vec::new(),
-            sibling_tabs: Vec::new(),
-            omit_primary_target: false,
-            primary_window_error: None,
-            dialog_open: false,
-            page_enable_hangs: false,
-            main_loader: "L_MAIN_1".into(),
-            iframe_loader: "L_IFRAME_1".into(),
-            oopif_loader: "L_OOPIF_1".into(),
-            tab_sessions: 0,
-            oopif_sessions: 0,
-            fail_key_down_after: None,
-            completed_key_pairs: 0,
-            click_opens_dialog: false,
-            dialog_vanished: false,
-            trusted_click_opens_dialog: None,
-            renderer_blocked: false,
-            detach_dialog_session: false,
-            dialog_blocks_page: false,
-            page_sessions: Vec::new(),
-            semantic_large_page: false,
-            semantic_html_style: String::new(),
-            semantic_full_dom_fails: false,
-            semantic_full_dom_times_out: false,
-            semantic_truncated_dom: false,
-            screenshot_data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9ZJrAAAAAASUVORK5CYII=".into(),
-            viewport_css_width: 800.0,
-            viewport_css_height: 600.0,
-            tab_visible: true,
-            select_outcome: Value::Null,
-            dom_click_changes_readback: true,
-            trusted_click_changes_readback: false,
-            dom_click_readback_available: true,
-            resolve_node_fails: false,
-            dom_click_stall_after: None,
-            dom_click_generation: 0,
-            dom_click_focused: false,
-            dom_click_reads_before_failure: None,
-            dom_click_readback_delay: None,
-            calls: Vec::new(),
-        }
-    }
-}
-
-fn screenshot_png_base64(width: u32, height: u32) -> String {
-    let image = RgbaImage::from_pixel(width, height, Rgba([18, 171, 52, 255]));
-    let mut encoded = Cursor::new(Vec::new());
-    DynamicImage::ImageRgba8(image)
-        .write_to(&mut encoded, ImageFormat::Png)
-        .expect("encode screenshot fixture PNG");
-    BASE64.encode(encoded.into_inner())
-}
-
 type SharedState = Arc<StdMutex<FixtureState>>;
-
-/// Main-frame document: a plain button, an open shadow root with an
-/// input, a user-agent shadow root (must be skipped), a same-process
-/// iframe with a button, and an OOPIF placeholder (no contentDocument).
-fn main_document() -> Value {
-    json!({
-        "root": {
-            "nodeType": 9,
-            "nodeName": "#document",
-            "documentURL": "https://fixture.test/",
-            "frameId": "F_MAIN",
-            "children": [{
-                "nodeType": 1,
-                "nodeName": "HTML",
-                "backendNodeId": 1,
-                "children": [
-                    {
-                        "nodeType": 1,
-                        "nodeName": "BUTTON",
-                        "backendNodeId": 10,
-                        "attributes": ["id", "main-btn"],
-                    },
-                    {
-                        "nodeType": 1,
-                        "nodeName": "DIV",
-                        "backendNodeId": 11,
-                        "shadowRoots": [{
-                            "nodeType": 11,
-                            "nodeName": "#document-fragment",
-                            "shadowRootType": "open",
-                            "backendNodeId": 12,
-                            "children": [{
-                                "nodeType": 1,
-                                "nodeName": "INPUT",
-                                "backendNodeId": 20,
-                                "attributes": ["aria-label", "Shadow Input", "type", "text"],
-                            }]
-                        }]
-                    },
-                    {
-                        "nodeType": 1,
-                        "nodeName": "INPUT",
-                        "backendNodeId": 21,
-                        "attributes": ["type", "text"],
-                        "shadowRoots": [{
-                            "nodeType": 11,
-                            "nodeName": "#document-fragment",
-                            "shadowRootType": "user-agent",
-                            "backendNodeId": 23,
-                            "children": [{
-                                "nodeType": 1,
-                                "nodeName": "DIV",
-                                "backendNodeId": 22,
-                                "attributes": ["role", "button"],
-                            }]
-                        }]
-                    },
-                    {
-                        "nodeType": 1,
-                        "nodeName": "IFRAME",
-                        "backendNodeId": 13,
-                        "frameId": "F_IFRAME",
-                        "contentDocument": {
-                            "nodeType": 9,
-                            "nodeName": "#document",
-                            "frameId": "F_IFRAME",
-                            "children": [{
-                                "nodeType": 1,
-                                "nodeName": "BUTTON",
-                                "backendNodeId": 30,
-                                "attributes": ["id", "inner-btn"],
-                            }]
-                        }
-                    },
-                    {
-                        "nodeType": 1,
-                        "nodeName": "IFRAME",
-                        "backendNodeId": 14,
-                        "frameId": "F_OOPIF",
-                    }
-                ]
-            }]
-        }
-    })
-}
-
-/// Large application document used to prove that hidden retained controls do
-/// not consume the semantic snapshot budget ahead of the active view.
-fn large_semantic_document(html_style: &str) -> Value {
-    let mut children = Vec::new();
-    for id in 0..320_i64 {
-        children.push(json!({
-            "nodeType": 1,
-            "nodeName": "BUTTON",
-            "backendNodeId": 1_000 + id,
-            "attributes": [
-                "aria-hidden", "true",
-                "style", "display:none",
-                "aria-label", format!("Retained control {id}"),
-            ],
-        }));
-    }
-    children.extend([
-        json!({
-            "nodeType": 1,
-            "nodeName": "H1",
-            "backendNodeId": 2_000,
-            "children": [{
-                "nodeType": 3,
-                "nodeName": "#text",
-                "nodeValue": "Visible message",
-                "backendNodeId": 2_001,
-            }],
-        }),
-        json!({
-            "nodeType": 1,
-            "nodeName": "P",
-            "backendNodeId": 2_002,
-            "children": [{
-                "nodeType": 3,
-                "nodeName": "#text",
-                "nodeValue": "Please review the attached fixture report.",
-                "backendNodeId": 2_003,
-            }],
-        }),
-        json!({
-            "nodeType": 1,
-            "nodeName": "TEXTAREA",
-            "backendNodeId": 2_010,
-            "attributes": ["aria-label", "Reply body"],
-        }),
-        json!({
-            "nodeType": 1,
-            "nodeName": "BUTTON",
-            "backendNodeId": 2_011,
-            "attributes": ["aria-label", "Reply"],
-        }),
-    ]);
-    for id in 0..305_i64 {
-        children.push(json!({
-            "nodeType": 1,
-            "nodeName": "BUTTON",
-            "backendNodeId": 3_000 + id,
-            "attributes": ["aria-label", format!("Archive item {id}")],
-        }));
-    }
-    json!({
-        "root": {
-            "nodeType": 9,
-            "nodeName": "#document",
-            "documentURL": "https://fixture.test/inbox/item-2",
-            "frameId": "F_MAIN",
-            "children": [{
-                "nodeType": 1,
-                "nodeName": "HTML",
-                "backendNodeId": 999,
-                "attributes": ["style", html_style],
-                "children": children,
-            }]
-        }
-    })
-}
-
-fn truncated_semantic_document() -> Value {
-    json!({
-        "root": {
-            "nodeType": 9,
-            "nodeName": "#document",
-            "documentURL": "https://fixture.test/inbox/item-2",
-            "frameId": "F_MAIN",
-            "children": [{
-                "nodeType": 1,
-                "nodeName": "HTML",
-                "backendNodeId": 999,
-                "childNodeCount": 629,
-                "children": [],
-            }]
-        }
-    })
-}
-
-fn large_semantic_ax_tree(frame_id: &str) -> Value {
-    if frame_id != "F_MAIN" {
-        return json!({"nodes": [{
-            "nodeId": format!("root-{frame_id}"),
-            "ignored": false,
-            "role": {"value": "RootWebArea"},
-            "name": {"value": "Inner fixture"},
-            "childIds": []
-        }]});
-    }
-    let mut child_ids = vec![
-        "heading".to_owned(),
-        "body".to_owned(),
-        "editor".to_owned(),
-        "reply".to_owned(),
-    ];
-    child_ids.extend((0..305).map(|id| format!("archive-{id}")));
-    let mut nodes = vec![
-        json!({
-            "nodeId": "root-main",
-            "ignored": false,
-            "role": {"value": "RootWebArea"},
-            "name": {"value": "Fixture inbox"},
-            "childIds": child_ids
-        }),
-        json!({
-            "nodeId": "heading",
-            "parentId": "root-main",
-            "ignored": false,
-            "backendDOMNodeId": 2000,
-            "role": {"value": "heading"},
-            "name": {"value": "Visible message"},
-            "childIds": []
-        }),
-        json!({
-            "nodeId": "body",
-            "parentId": "root-main",
-            "ignored": false,
-            "backendDOMNodeId": 2003,
-            "role": {"value": "StaticText"},
-            "name": {"value": "Please review the attached fixture report."},
-            "childIds": []
-        }),
-        json!({
-            "nodeId": "editor",
-            "parentId": "root-main",
-            "ignored": false,
-            "backendDOMNodeId": 2010,
-            "role": {"value": "textbox"},
-            "name": {"value": "Reply body"},
-            "value": {"value": ""},
-            "properties": [
-                {"name": "editable", "value": {"value": "plaintext"}},
-                {"name": "focusable", "value": {"value": true}}
-            ],
-            "childIds": []
-        }),
-        json!({
-            "nodeId": "reply",
-            "parentId": "root-main",
-            "ignored": false,
-            "backendDOMNodeId": 2011,
-            "role": {"value": "button"},
-            "name": {"value": "Reply"},
-            "properties": [
-                {"name": "disabled", "value": {"value": false}},
-                {"name": "focusable", "value": {"value": true}}
-            ],
-            "childIds": []
-        }),
-    ];
-    for id in 0..305_i64 {
-        nodes.push(json!({
-            "nodeId": format!("archive-{id}"),
-            "parentId": "root-main",
-            "ignored": false,
-            "backendDOMNodeId": 3_000 + id,
-            "role": {"value": "button"},
-            "name": {"value": format!("Archive item {id}")},
-            "childIds": []
-        }));
-    }
-    json!({"nodes": nodes})
-}
-
-fn semantic_layout_snapshot(backends: &[i64], bounds: &[[f64; 4]]) -> Value {
-    let styles = (0..backends.len())
-        .map(|_| json!([0, 1, 2, 3, 3]))
-        .collect::<Vec<_>>();
-    let node_indices = (0..backends.len()).collect::<Vec<_>>();
-    let paint_orders = (1..=backends.len()).collect::<Vec<_>>();
-    json!({
-        "strings": ["block", "visible", "1", "auto", "pointer"],
-        "documents": [{
-            "nodes": {"backendNodeId": backends},
-            "layout": {
-                "nodeIndex": node_indices,
-                "bounds": bounds,
-                "styles": styles,
-                "paintOrders": paint_orders
-            }
-        }]
-    })
-}
-
-fn oopif_document() -> Value {
-    json!({
-        "root": {
-            "nodeType": 9,
-            "nodeName": "#document",
-            "documentURL": "https://ads.example/frame",
-            "frameId": "F_OOPIF",
-            "children": [{
-                "nodeType": 1,
-                "nodeName": "HTML",
-                "backendNodeId": 90,
-                "children": [{
-                    "nodeType": 1,
-                    "nodeName": "INPUT",
-                    "backendNodeId": 100,
-                    "attributes": ["id", "ad-input", "type", "text"],
-                }]
-            }]
-        }
-    })
-}
 
 fn fixture_handler(state: SharedState) -> MockHandler {
     Arc::new(move |call| {
@@ -509,6 +84,16 @@ fn fixture_handler(state: SharedState) -> MockHandler {
 
         match call.method.as_str() {
             "Target.getTargets" => {
+                if st.silent_get_targets {
+                    return MockReply::hang();
+                }
+                if st.fail_get_targets {
+                    let reply = MockReply::method_not_found("Target.getTargets");
+                    return match &st.probe_reply_ready {
+                        Some(ready) => reply.after_notification(ready.clone()),
+                        None => reply,
+                    };
+                }
                 let mut infos: Vec<Value> = Vec::new();
                 if !st.omit_primary_target {
                     infos.push(json!({
@@ -543,7 +128,13 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                 } else if let Some((code, message)) = st.primary_window_error.clone() {
                     MockReply::err(code, &message)
                 } else {
-                    MockReply::ok(json!({ "windowId": 11 }))
+                    let window_id = st
+                        .sibling_tabs
+                        .iter()
+                        .find(|tab| tab["targetId"].as_str() == Some(target_id))
+                        .and_then(|tab| tab["windowId"].as_i64())
+                        .unwrap_or(11);
+                    MockReply::ok(json!({ "windowId": window_id }))
                 }
             }
             "Browser.getWindowBounds" => MockReply::ok(json!({
@@ -551,25 +142,7 @@ fn fixture_handler(state: SharedState) -> MockHandler {
             })),
             "Target.attachToTarget" => {
                 st.tab_sessions += 1;
-                let reply =
-                    MockReply::ok(json!({ "sessionId": format!("tab-sess-{}", st.tab_sessions) }));
-                if !std::mem::take(&mut st.detach_dialog_session) {
-                    return reply;
-                }
-                let detached = std::mem::take(&mut st.page_sessions);
-                reply.with_events(
-                    detached
-                        .into_iter()
-                        .map(|session| MockEvent {
-                            method: "Target.detachedFromTarget".into(),
-                            params: json!({ "sessionId": session, "targetId": "T1" }),
-                            session_id: None,
-                        })
-                        .collect(),
-                )
-            }
-            "Page.enable" if is_tab && (st.page_enable_hangs || st.dialog_blocks_page) => {
-                MockReply::hang()
+                MockReply::ok(json!({ "sessionId": format!("tab-sess-{}", st.tab_sessions) }))
             }
             "Page.enable" if is_tab => {
                 st.page_sessions.push(sess.clone());
@@ -591,57 +164,14 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                 "frameTree": {
                     "frame": {
                         "id": "F_MAIN",
-                        "loaderId": st.main_loader.clone(),
-                        "url": st.main_url.clone(),
-                    },
-                    "childFrames": [{
-                        "frame": {
-                            "id": "F_IFRAME",
-                            "parentId": "F_MAIN",
-                            "loaderId": st.iframe_loader.clone(),
-                            "url": "https://fixture.test/inner",
-                        }
-                    }]
-                }
-            })),
-            "Page.getFrameTree" if is_oopif => MockReply::ok(json!({
-                "frameTree": {
-                    "frame": {
-                        "id": "F_OOPIF",
-                        "loaderId": st.oopif_loader.clone(),
-                        "url": "https://ads.example/frame",
+                        "loaderId": "L_MAIN",
+                        "mimeType": if st.pdf_viewer { "application/pdf" } else { "text/html" },
+                        "url": if st.main_url.is_empty() {"https://fixture.test/"} else { &st.main_url },
                     }
                 }
             })),
-            "DOM.getDocument" if is_tab => {
-                let depth = call.params["depth"].as_i64().unwrap_or(-1);
-                if st.semantic_full_dom_times_out && (depth == -1 || depth > 8) {
-                    MockReply::err(-32000, "CDP DOM.getDocument timed out after 20s")
-                } else if st.semantic_full_dom_fails && (depth == -1 || depth > 8) {
-                    MockReply::err(-32000, "Object reference chain is too long")
-                } else if st.semantic_truncated_dom && depth == 8 {
-                    MockReply::ok(truncated_semantic_document())
-                } else {
-                    MockReply::ok(if st.semantic_large_page {
-                        large_semantic_document(&st.semantic_html_style)
-                    } else {
-                        main_document()
-                    })
-                }
-            }
-            "DOM.describeNode" if is_tab && call.params["backendNodeId"] == 999 => {
-                MockReply::ok(json!({
-                    "node": large_semantic_document(&st.semantic_html_style)["root"]["children"][0].clone()
-                }))
-            }
-            "DOM.getDocument" if is_oopif => MockReply::ok(oopif_document()),
-            "Accessibility.getFullAXTree" if is_tab => {
-                let frame_id = call.params["frameId"].as_str().unwrap_or("F_MAIN");
-                if st.semantic_large_page {
-                    MockReply::ok(large_semantic_ax_tree(frame_id))
-                } else {
-                    MockReply::ok(json!({"nodes": []}))
-                }
+            "Accessibility.getFullAXTree" if is_tab && st.pdf_viewer => {
+                MockReply::ok(json!({"nodes":[{"role":{"value":"Iframe"}}]}))
             }
             "Accessibility.getFullAXTree" if is_oopif => MockReply::ok(json!({"nodes": [
                 {"nodeId": "oopif-root", "ignored": false,
@@ -652,50 +182,43 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                  "properties": [{"name": "editable", "value": {"value": "plaintext"}}],
                  "childIds": []}
             ]})),
-            "DOMSnapshot.captureSnapshot" if is_tab => {
-                if st.semantic_large_page {
-                    let mut backends = vec![999, 2000, 2003, 2010, 2011];
-                    let mut bounds = vec![
-                        [0.0, 0.0, 800.0, 600.0],
-                        [20.0, 20.0, 500.0, 40.0],
-                        [20.0, 80.0, 600.0, 80.0],
-                        [20.0, 180.0, 600.0, 120.0],
-                        [20.0, 320.0, 100.0, 36.0],
-                    ];
-                    for id in 0..305_i64 {
-                        backends.push(3_000 + id);
-                        bounds.push([20.0, 2_000.0 + id as f64 * 40.0, 160.0, 30.0]);
-                    }
-                    MockReply::ok(semantic_layout_snapshot(&backends, &bounds))
-                } else {
-                    MockReply::ok(semantic_layout_snapshot(&[], &[]))
-                }
+            "Runtime.evaluate" if call.params["expression"] == "location.replace('/next')" => {
+                let session_id = st.page_sessions.last().cloned();
+                MockReply::err(-32000, "Inspected target navigated or closed").with_events(vec![
+                    MockEvent {
+                        method: "Page.frameNavigated".into(),
+                        session_id: session_id.clone(),
+                        params: json!({"frame":{"id":"F_MAIN","loaderId":"L_NEXT"}}),
+                    },
+                    MockEvent {
+                        method: "Page.lifecycleEvent".into(),
+                        session_id,
+                        params: json!({"frameId":"F_MAIN","loaderId":"L_NEXT","name":"DOMContentLoaded"}),
+                    },
+                ])
             }
-            "DOMSnapshot.captureSnapshot" if is_oopif => MockReply::ok(semantic_layout_snapshot(
-                &[90, 100],
-                &[[0.0, 0.0, 300.0, 100.0], [10.0, 10.0, 120.0, 30.0]],
-            )),
-            "Page.getLayoutMetrics" => MockReply::ok(json!({
-                "cssVisualViewport": {
-                    "pageX": 0.0,
-                    "pageY": 0.0,
-                    "clientWidth": st.viewport_css_width,
-                    "clientHeight": st.viewport_css_height
-                }
-            })),
+            "Runtime.evaluate"
+                if call.params["expression"]
+                    == "throw Error('Execution context was destroyed')" =>
+            {
+                MockReply::ok(
+                    json!({"exceptionDetails":{"exception":{"description":"Error: Execution context was destroyed"}}}),
+                )
+            }
             "Runtime.evaluate"
                 if call.params["expression"] == "document.visibilityState === 'visible'" =>
             {
                 MockReply::ok(json!({
                     "result": {
                         "type": "boolean",
-                        "value": st.tab_visible
+                        "value": true
                     }
                 }))
             }
-            "Page.captureScreenshot" if is_tab => {
-                MockReply::ok(json!({"data": st.screenshot_data.clone()}))
-            }
+            "Input.insertText"
+            | "Runtime.enable"
+            | "Target.setDiscoverTargets"
+            | "Page.setLifecycleEventsEnabled" => MockReply::ok(json!({})),
             "Page.navigate" if is_tab => MockReply::ok(json!({
                 "frameId": "F_MAIN",
                 "loaderId": "L_MAIN_NAVIGATED",
@@ -704,11 +227,8 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                 if call.params["autoAttach"].as_bool() == Some(false) {
                     return MockReply::ok(json!({}));
                 }
-                if !st.oopif_supported {
-                    return MockReply::method_not_found("Target.setAutoAttach");
-                }
                 let mut events = Vec::new();
-                if st.oopif_present {
+                if st.pdf_viewer {
                     st.oopif_sessions += 1;
                     events.push(MockEvent {
                         method: "Target.attachedToTarget".into(),
@@ -718,7 +238,7 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                             "targetInfo": {
                                 "targetId": "T_OOPIF",
                                 "type": "iframe",
-                                "url": "https://ads.example/frame",
+                                "url": if st.pdf_viewer {"chrome-extension://pdf/index.html"} else {"https://ads.example/frame"},
                                 "attached": true,
                             },
                             "waitingForDebugger": false,
@@ -759,146 +279,8 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                 }
                 MockReply::ok(json!({})).with_events(events)
             }
-            "DOM.scrollIntoViewIfNeeded" => MockReply::ok(json!({})),
-            "DOM.getBoxModel" => {
-                let backend = call.params["backendNodeId"].as_i64().unwrap_or(0);
-                let known = if is_oopif {
-                    backend == 100
-                } else {
-                    [10, 20, 21, 30].contains(&backend)
-                };
-                if known {
-                    let (x, y) = ((backend * 10) as f64, (backend * 10) as f64);
-                    MockReply::ok(json!({
-                        "model": {
-                            "content": [x, y, x + 20.0, y, x + 20.0, y + 10.0, x, y + 10.0]
-                        }
-                    }))
-                } else {
-                    MockReply::err(-32000, "No node with given id")
-                }
-            }
-            "Input.dispatchKeyEvent" => {
-                let event_type = call.params["type"].as_str().unwrap_or_default();
-                if event_type == "keyDown" && st.fail_key_down_after == Some(st.completed_key_pairs)
-                {
-                    MockReply::err(-32000, "fixture key delivery failure")
-                } else {
-                    if event_type == "keyUp" {
-                        st.completed_key_pairs += 1;
-                    }
-                    MockReply::ok(json!({}))
-                }
-            }
-            "Input.dispatchMouseEvent" | "Emulation.setFocusEmulationEnabled"
-                if st.renderer_blocked =>
-            {
-                MockReply::hang()
-            }
-            "Input.dispatchMouseEvent"
-                if st
-                    .trusted_click_opens_dialog
-                    .is_some_and(|opener| call.params["type"] == opener) =>
-            {
-                st.renderer_blocked = true;
-                let events = st
-                    .page_sessions
-                    .iter()
-                    .map(|page_session| MockEvent {
-                        method: "Page.javascriptDialogOpening".into(),
-                        session_id: Some(page_session.clone()),
-                        params: json!({ "type": "confirm", "message": "Delete?", "url": st.main_url }),
-                    })
-                    .collect();
-                MockReply::hang().with_events(events)
-            }
-            "Input.dispatchMouseEvent" => {
-                if st.trusted_click_changes_readback && call.params["type"] == "mouseReleased" {
-                    st.dom_click_generation += 1;
-                }
-                MockReply::ok(json!({}))
-            }
-            "DOM.focus" | "Emulation.setFocusEmulationEnabled" | "Input.insertText" => {
-                MockReply::ok(json!({}))
-            }
-            "DOM.resolveNode" if st.resolve_node_fails => {
-                MockReply::err(-32000, "No node with given id")
-            }
-            "DOM.resolveNode" => MockReply::ok(json!({
-                "object": { "objectId": format!("obj-{}", call.params["backendNodeId"]) }
-            })),
-            "Runtime.callFunctionOn"
-                if call.params["functionDeclaration"]
-                    .as_str()
-                    .is_some_and(|declaration| declaration.contains("HTMLSelectElement")) =>
-            {
-                MockReply::ok(json!({ "result": { "value": st.select_outcome.clone() } }))
-            }
-            "Runtime.callFunctionOn"
-                if call.params["functionDeclaration"]
-                    .as_str()
-                    .is_some_and(|function| function.contains("ariaPressed")) =>
-            {
-                if let Some(remaining) = st.dom_click_stall_after.as_mut() {
-                    if *remaining == 0 {
-                        let mut reply = MockReply::ok(json!({}));
-                        reply.suppress_response = true;
-                        return reply;
-                    }
-                    *remaining -= 1;
-                }
-                if let Some(remaining) = st.dom_click_reads_before_failure.as_mut() {
-                    if *remaining == 0 {
-                        return MockReply::err(-32000, "execution context destroyed");
-                    }
-                    *remaining -= 1;
-                }
-                if !st.dom_click_readback_available {
-                    return MockReply::err(-32000, "semantic click readback unavailable");
-                }
-                assert!(!call.params["functionDeclaration"]
-                    .as_str()
-                    .unwrap()
-                    .contains("activeElement"));
-                let value = json!({
-                    "innerText": format!("counter={}", st.dom_click_generation)
-                });
-                let mut reply = MockReply::ok(json!({ "result": { "value": value } }));
-                reply.delay = st.dom_click_readback_delay;
-                reply
-            }
-            "Runtime.callFunctionOn" => {
-                st.dom_click_focused = true;
-                if st.dom_click_changes_readback {
-                    st.dom_click_generation += 1;
-                }
-                let declaration = call.params["functionDeclaration"]
-                    .as_str()
-                    .unwrap_or_default();
-                if st.click_opens_dialog && declaration.contains("const el = this;") {
-                    let events = st
-                        .page_sessions
-                        .iter()
-                        .map(|page_session| MockEvent {
-                            method: "Page.javascriptDialogOpening".into(),
-                            session_id: Some(page_session.clone()),
-                            params: json!({
-                                "url": "https://fixture.test/",
-                                "message": "Delete?",
-                                "type": "confirm",
-                                "hasBrowserHandler": false,
-                            }),
-                        })
-                        .collect();
-                    return MockReply::hang().with_events(events);
-                }
-                MockReply::ok(json!({ "result": { "value": true } }))
-            }
-            "Page.handleJavaScriptDialog" if is_tab && st.dialog_vanished => {
-                MockReply::err(-32602, "No dialog is showing")
-            }
             "Page.handleJavaScriptDialog" if is_tab => {
-                st.renderer_blocked = false;
+                st.dialog_open = false;
                 MockReply::ok(json!({})).with_events(vec![MockEvent {
                     method: "Page.javascriptDialogClosed".into(),
                     session_id: Some(sess.clone()),
@@ -931,6 +313,11 @@ struct FixturePlatform {
 /// and which restores core asked for.
 #[derive(Default)]
 struct FixtureFocus {
+    product: Option<BrowserProduct>,
+    endpoint_ready: bool,
+    accept_consent: bool,
+    consent_response_ready: Option<Arc<tokio::sync::Notify>>,
+    consent_attempts: StdMutex<Vec<u8>>,
     attach_activates_browser: bool,
     frontmost: StdMutex<Option<i64>>,
     restores: StdMutex<Vec<(i64, i64)>>,
@@ -938,6 +325,55 @@ struct FixtureFocus {
     /// can guard a background attach.
     browser_off_space: bool,
     guards: StdMutex<Vec<(i64, u64)>>,
+    /// Re-proofs of the approved endpoint that still find it. After them it
+    /// is gone, owned by `reproof_owner` when set, or refused by the platform
+    /// as owner-mismatched when `reproof_refuses`. `None` always finds it.
+    reproofs_left: StdMutex<Option<usize>>,
+    reproof_owner: Option<i64>,
+    reproof_refuses: bool,
+    /// A live background guard puts the user's app straight back when the
+    /// browser brings itself forward, and records that it did.
+    guard_live: Arc<AtomicBool>,
+    guard_saw_activation: Arc<AtomicBool>,
+    /// A live foreground watch, and whether it saw the browser come forward.
+    watch_live: Arc<AtomicBool>,
+    watch_saw_activation: Arc<AtomicBool>,
+    /// The platform's activation notice reaches the watch only after the
+    /// attach returned.
+    activation_notice_late: bool,
+    /// The user switches to this app after the browser came forward, before
+    /// the attach returns.
+    user_switches_to: Option<i64>,
+    /// The user switches to this app while the attach is pending, before the
+    /// browser brings itself forward.
+    user_switched_away_to: Option<i64>,
+}
+
+/// Clears `live` when dropped.
+struct FixtureLive(Arc<AtomicBool>);
+
+impl FixtureLive {
+    fn start(live: &Arc<AtomicBool>) -> Self {
+        live.store(true, Ordering::SeqCst);
+        Self(live.clone())
+    }
+}
+
+impl Drop for FixtureLive {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+struct FixtureWatch {
+    _live: FixtureLive,
+    saw_activation: Arc<AtomicBool>,
+}
+
+impl BrowserForegroundWatch for FixtureWatch {
+    fn finish(self: Box<Self>) -> bool {
+        self.saw_activation.load(Ordering::SeqCst)
+    }
 }
 
 #[async_trait]
@@ -961,7 +397,7 @@ impl BrowserPlatform for FixturePlatform {
         &self,
         browser_pid: i64,
         window_id: u64,
-    ) -> Option<Box<dyn std::any::Any + Send>> {
+    ) -> Option<Box<dyn BrowserForegroundWatch>> {
         if !self.focus.browser_off_space {
             return None;
         }
@@ -970,7 +406,20 @@ impl BrowserPlatform for FixturePlatform {
             .lock()
             .unwrap()
             .push((browser_pid, window_id));
-        Some(Box::new(()))
+        Some(Box::new(FixtureWatch {
+            _live: FixtureLive::start(&self.focus.guard_live),
+            saw_activation: self.focus.guard_saw_activation.clone(),
+        }))
+    }
+
+    fn watch_browser_foreground(
+        &self,
+        _browser_pid: i64,
+    ) -> Option<Box<dyn BrowserForegroundWatch>> {
+        Some(Box::new(FixtureWatch {
+            _live: FixtureLive::start(&self.focus.watch_live),
+            saw_activation: self.focus.watch_saw_activation.clone(),
+        }))
     }
 
     fn restore_frontmost_app(&self, previous_pid: i64, browser_pid: i64) -> bool {
@@ -986,7 +435,7 @@ impl BrowserPlatform for FixturePlatform {
         Ok(BrowserClassification {
             is_browser: true,
             engine: BrowserEngineFamily::Chromium,
-            product_kind: BrowserProduct::GoogleChrome,
+            product_kind: self.focus.product.unwrap_or(BrowserProduct::GoogleChrome),
             product: Some("MockChrome".into()),
             channel: Some("stable".into()),
             // The mock endpoint is an explicit in-process harness, not a
@@ -1012,7 +461,18 @@ impl BrowserPlatform for FixturePlatform {
                 owner_pid: pid,
                 detail: None,
             },
+            title_shape: NativeTitleShape::Full,
         })
+    }
+
+    async fn native_windows(
+        &self,
+        _pid: i64,
+    ) -> Result<Option<Vec<NativeWindowInfo>>, BrowserRefusal> {
+        Ok(self
+            .endpoint_state
+            .as_ref()
+            .and_then(|state| state.lock().unwrap().native_peers.clone()))
     }
 
     async fn is_only_exact_native_window(
@@ -1041,12 +501,14 @@ impl BrowserPlatform for FixturePlatform {
         if !self.managed_endpoint_visible {
             return Ok(None);
         }
-        self.discover_existing_profile_endpoint(pid).await
+        self.discover_existing_profile_endpoint(pid, BrowserProduct::GoogleChrome)
+            .await
     }
 
     async fn discover_existing_profile_endpoint(
         &self,
         pid: i64,
+        _product: BrowserProduct,
     ) -> Result<Option<OwnedEndpoint>, BrowserRefusal> {
         if !self.existing_endpoint_visible.load(Ordering::SeqCst) {
             return Ok(None);
@@ -1067,10 +529,27 @@ impl BrowserPlatform for FixturePlatform {
     async fn reprove_existing_profile_endpoint(
         &self,
         pid: i64,
+        _product: BrowserProduct,
         expected_ws_url: &str,
     ) -> Result<Option<OwnedEndpoint>, BrowserRefusal> {
         if expected_ws_url != self.ws_url {
             return Ok(None);
+        }
+        let mut owner_pid = pid;
+        if let Some(left) = self.focus.reproofs_left.lock().unwrap().as_mut() {
+            if *left > 0 {
+                *left -= 1;
+            } else if self.focus.reproof_refuses {
+                return Err(BrowserRefusal::new(
+                    super::refusal::BrowserRefusalCode::BrowserEndpointOwnerMismatch,
+                    "the fixture DevTools endpoint changed",
+                ));
+            } else {
+                match self.focus.reproof_owner {
+                    Some(owner) => owner_pid = owner,
+                    None => return Ok(None),
+                }
+            }
         }
         Ok(Some(OwnedEndpoint {
             ws_url: self.ws_url.clone(),
@@ -1078,7 +557,7 @@ impl BrowserPlatform for FixturePlatform {
             transport: EndpointTransport::LegacyJsonVersion,
             ownership: EndpointOwnershipProof {
                 method: EndpointOwnershipMethod::ListeningSocketPid,
-                owner_pid: pid,
+                owner_pid,
                 listener_pid: None,
                 detail: Some("fixture exact approved endpoint".to_owned()),
             },
@@ -1087,51 +566,89 @@ impl BrowserPlatform for FixturePlatform {
 
     async fn setup_existing_profile_endpoint(
         &self,
-        _request: ExistingProfileSetupRequest,
-    ) -> Result<ExistingProfileSetupOutcome, BrowserRefusal> {
+        request: ExistingProfileSetupRequest,
+    ) -> Result<super::setup::PendingSetup, BrowserRefusal> {
         self.setup_invoked.store(true, Ordering::SeqCst);
-        Ok(ExistingProfileSetupOutcome {
-            opened_setup_page: true,
-            closed_setup_page: false,
-            enabled_remote_debugging: true,
-            used_bounded_pixel_fallback: false,
-            focused_setup_address_field: true,
-            foregrounded_window: false,
-            injected_global_input: false,
-            endpoint: Some(OwnedEndpoint {
-                ws_url: self.ws_url.clone(),
-                http_port: None,
-                transport: EndpointTransport::DevToolsActivePort,
-                ownership: EndpointOwnershipProof {
-                    method: EndpointOwnershipMethod::ListeningSocketPid,
-                    owner_pid: 1,
-                    listener_pid: None,
-                    detail: Some("fixture exact setup transition".to_owned()),
-                },
-            }),
-        })
-    }
-
-    async fn commit_existing_profile_setup(
-        &self,
-        _request: ExistingProfileSetupRequest,
-    ) -> Result<bool, BrowserRefusal> {
-        Ok(true)
-    }
-
-    async fn abort_existing_profile_setup(
-        &self,
-        _request: ExistingProfileSetupRequest,
-        error: BrowserRefusal,
-    ) -> BrowserRefusal {
-        self.setup_aborted.store(true, Ordering::SeqCst);
-        error
+        // With `attach_activates_browser`, the browser brings itself to the
+        // front during setup, the way Chrome does to show its consent prompt.
+        if self.focus.attach_activates_browser {
+            if let Some(app) = self.focus.user_switched_away_to {
+                *self.focus.frontmost.lock().unwrap() = Some(app);
+            }
+            // A browser already in front is not activated again.
+            let activates = *self.focus.frontmost.lock().unwrap() != Some(request.pid);
+            if activates
+                && self.focus.watch_live.load(Ordering::SeqCst)
+                && !self.focus.activation_notice_late
+            {
+                self.focus
+                    .watch_saw_activation
+                    .store(true, Ordering::SeqCst);
+            }
+            // A live guard puts the user's app straight back.
+            if activates && self.focus.guard_live.load(Ordering::SeqCst) {
+                self.focus
+                    .guard_saw_activation
+                    .store(true, Ordering::SeqCst);
+            } else {
+                *self.focus.frontmost.lock().unwrap() = Some(request.pid);
+                if let Some(app) = self.focus.user_switches_to {
+                    *self.focus.frontmost.lock().unwrap() = Some(app);
+                }
+            }
+        }
+        struct FixtureSetup(Arc<AtomicBool>);
+        impl super::setup::SetupUi for FixtureSetup {
+            fn commit(self: Box<Self>) -> Result<Option<bool>, BrowserRefusal> {
+                Ok(Some(true))
+            }
+            fn rollback(self: Box<Self>, error: BrowserRefusal, _: bool) -> BrowserRefusal {
+                self.0.store(true, Ordering::SeqCst);
+                error
+            }
+        }
+        Ok(super::setup::PendingSetup::new(
+            ExistingProfileSetupOutcome {
+                opened_setup_page: true,
+                closed_setup_page: false,
+                enabled_remote_debugging: true,
+                used_bounded_pixel_fallback: false,
+                focused_setup_address_field: true,
+                foregrounded_window: false,
+                injected_global_input: false,
+                endpoint: Some(OwnedEndpoint {
+                    ws_url: self.ws_url.clone(),
+                    http_port: None,
+                    transport: EndpointTransport::DevToolsActivePort,
+                    ownership: EndpointOwnershipProof {
+                        method: EndpointOwnershipMethod::ListeningSocketPid,
+                        owner_pid: 1,
+                        listener_pid: None,
+                        detail: Some("fixture exact setup transition".to_owned()),
+                    },
+                }),
+            },
+            FixtureSetup(self.setup_aborted.clone()),
+        ))
     }
 
     async fn handle_existing_profile_consent(
         &self,
-        _request: BrowserConsentRequest,
+        request: BrowserConsentRequest,
     ) -> Result<BrowserConsentOutcome, BrowserRefusal> {
+        if self.focus.accept_consent {
+            request.action.perform(|| {
+                self.focus
+                    .consent_attempts
+                    .lock()
+                    .unwrap()
+                    .push(request.attempt)
+            });
+            if let Some(ready) = &self.focus.consent_response_ready {
+                ready.notify_one();
+            }
+            return Ok(BrowserConsentOutcome::Accepted);
+        }
         if self.stall_consent {
             tokio::time::sleep(std::time::Duration::from_secs(10)).await;
             return Ok(BrowserConsentOutcome::NotPresent);
@@ -1236,8 +753,25 @@ impl crate::consent::ProtectedConsentProvider for FixtureProtectedProvider {
 }
 
 async fn protected_existing_profile_fixture() -> (Fixture, Arc<FixtureProtectedProvider>) {
+    protected_existing_profile_fixture_with_consent(Default::default(), false).await
+}
+
+async fn protected_existing_profile_fixture_with_consent(
+    focus: Arc<FixtureFocus>,
+    stall_consent: bool,
+) -> (Fixture, Arc<FixtureProtectedProvider>) {
     let state = Arc::new(StdMutex::new(FixtureState::default()));
     let server = MockCdpServer::start(fixture_handler(state.clone())).await;
+    protected_existing_profile_fixture_at(server.ws_url(), state, server, focus, stall_consent)
+}
+
+fn protected_existing_profile_fixture_at(
+    ws_url: String,
+    state: SharedState,
+    server: MockCdpServer,
+    focus: Arc<FixtureFocus>,
+    stall_consent: bool,
+) -> (Fixture, Arc<FixtureProtectedProvider>) {
     let setup_invoked = Arc::new(AtomicBool::new(false));
     let provider = Arc::new(FixtureProtectedProvider {
         consent_seen: AtomicBool::new(false),
@@ -1245,7 +779,7 @@ async fn protected_existing_profile_fixture() -> (Fixture, Arc<FixtureProtectedP
     let engine = BrowserEngine::new_with_protected_consent_provider(
         Arc::new(FixturePlatform {
             endpoint_state: None,
-            ws_url: server.ws_url(),
+            ws_url,
             trusted_input_limited: false,
             managed_endpoint_visible: false,
             process_role: BrowserProcessRole::StandaloneConsumer,
@@ -1253,8 +787,8 @@ async fn protected_existing_profile_fixture() -> (Fixture, Arc<FixtureProtectedP
             existing_endpoint_visible: Arc::new(AtomicBool::new(true)),
             setup_invoked: setup_invoked.clone(),
             setup_aborted: Arc::new(AtomicBool::new(false)),
-            stall_consent: false,
-            focus: Default::default(),
+            stall_consent,
+            focus,
         }),
         Some(provider.clone()),
     );
@@ -1314,16 +848,22 @@ async fn attach_fixture_with_space(
     frontmost: i64,
     browser_off_space: bool,
 ) -> (Fixture, Arc<FixtureFocus>, Arc<FixtureProtectedProvider>) {
+    attach_fixture(FixtureFocus {
+        attach_activates_browser: true,
+        frontmost: StdMutex::new(Some(frontmost)),
+        browser_off_space,
+        ..FixtureFocus::default()
+    })
+    .await
+}
+
+async fn attach_fixture(
+    focus: FixtureFocus,
+) -> (Fixture, Arc<FixtureFocus>, Arc<FixtureProtectedProvider>) {
     let state = Arc::new(StdMutex::new(FixtureState::default()));
     let server = MockCdpServer::start(fixture_handler(state.clone())).await;
     let setup_invoked = Arc::new(AtomicBool::new(false));
-    let focus = Arc::new(FixtureFocus {
-        attach_activates_browser: true,
-        frontmost: StdMutex::new(Some(frontmost)),
-        restores: StdMutex::new(Vec::new()),
-        browser_off_space,
-        guards: StdMutex::new(Vec::new()),
-    });
+    let focus = Arc::new(focus);
     let provider = Arc::new(FixtureProtectedProvider {
         consent_seen: AtomicBool::new(false),
     });
@@ -1335,7 +875,7 @@ async fn attach_fixture_with_space(
             managed_endpoint_visible: false,
             process_role: BrowserProcessRole::StandaloneConsumer,
             managed_discovery_invoked: Arc::new(AtomicBool::new(false)),
-            existing_endpoint_visible: Arc::new(AtomicBool::new(false)),
+            existing_endpoint_visible: Arc::new(AtomicBool::new(focus.endpoint_ready)),
             setup_invoked: setup_invoked.clone(),
             setup_aborted: Arc::new(AtomicBool::new(false)),
             stall_consent: false,
@@ -1475,6 +1015,223 @@ async fn approved_existing_profile_attach_claims_then_binds_one_generation() {
 }
 
 #[tokio::test]
+async fn failed_prepare_probe_releases_only_the_preparing_session() {
+    for with_peer in [false, true] {
+        let (f, _) = protected_existing_profile_fixture().await;
+        let prepare = |session: &'static str| {
+            let engine = f.engine.clone();
+            async move {
+                let result = BrowserPrepareTool::new(engine)
+                    .invoke(json!({
+                        "pid": 1,
+                        "window_id": 7,
+                        "session": session,
+                        "_transport_session_id": session,
+                        "strategy": { "kind": "existing_profile" }
+                    }))
+                    .await;
+                structured(&result).clone()
+            }
+        };
+        if with_peer {
+            let peer = prepare("prepare-probe-peer").await;
+            assert_eq!(peer["status"], "ok", "{peer}");
+        }
+        f.state.lock().unwrap().fail_get_targets = true;
+        let result = prepare("prepare-probe-failure").await;
+        assert_eq!(result["status"], "refused", "{result}");
+        assert_eq!(result["refusal"]["code"], "browser_reconnect_exhausted");
+        assert_eq!(result["refusal"]["detail"]["retried_after_consent"], false);
+        assert_eq!(f._server.accepted_connections(), 1);
+        assert!(f
+            .engine
+            .existing_profile_grant("prepare-probe-failure", Some("prepare-probe-failure"), 1)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            f.engine
+                .pool
+                .shared_socket_holders(&f._server.ws_url())
+                .await,
+            with_peer.then_some(1),
+            "failure must release this holder without evicting a peer"
+        );
+
+        f.state.lock().unwrap().fail_get_targets = false;
+        let result = prepare("prepare-probe-recovery").await;
+        assert_eq!(result["status"], "ok", "{result}");
+        assert_eq!(
+            f._server.accepted_connections(),
+            if with_peer { 1 } else { 2 }
+        );
+        if with_peer {
+            let state = GetBrowserStateTool::new(f.engine.clone())
+                .invoke(json!({
+                    "pid": 1, "window_id": 7,
+                    "session": "prepare-probe-peer",
+                    "_transport_session_id": "prepare-probe-peer"
+                }))
+                .await;
+            assert_eq!(structured(&state)["status"], "ok", "{}", structured(&state));
+            crate::session::fire_session_end("prepare-probe-peer");
+        }
+        crate::session::fire_session_end("prepare-probe-recovery");
+    }
+}
+
+#[tokio::test]
+async fn silent_prepare_socket_is_refused_and_released() {
+    let (f, _) = protected_existing_profile_fixture().await;
+    f.state.lock().unwrap().silent_get_targets = true;
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        BrowserPrepareTool::new(f.engine.clone()).invoke(json!({
+            "pid": 1, "window_id": 7, "session": "prepare-silent",
+            "_transport_session_id": "prepare-silent",
+            "strategy": { "kind": "existing_profile" }
+        })),
+    )
+    .await
+    .expect("unavailable consent must settle without waiting for the CDP timeout");
+    let result = structured(&result);
+    assert_eq!(result["status"], "refused", "{result}");
+    assert_eq!(result["refusal"]["code"], "browser_route_unavailable");
+    assert!(f
+        .state
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .any(|(_, method, _)| method == "Target.getTargets"));
+    assert_eq!(
+        f.engine
+            .pool
+            .shared_socket_holders(&f._server.ws_url())
+            .await,
+        None
+    );
+    assert!(f
+        .engine
+        .existing_profile_grant("prepare-silent", Some("prepare-silent"), 1)
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn cancelled_prepare_probe_releases_only_its_socket_hold() {
+    for with_peer in [false, true] {
+        let (f, _) =
+            protected_existing_profile_fixture_with_consent(Default::default(), true).await;
+        let url = f._server.ws_url();
+        let peer = if with_peer {
+            Some(f.engine.pool.claim_existing(&url, u64::MAX).await.unwrap())
+        } else {
+            None
+        };
+        f.state.lock().unwrap().silent_get_targets = true;
+        let engine = f.engine.clone();
+        let pending = tokio::spawn(async move {
+            BrowserPrepareTool::new(engine)
+                .invoke(json!({
+                    "pid": 1, "window_id": 7, "session": "prepare-cancelled-probe",
+                    "_transport_session_id": "prepare-cancelled-probe",
+                    "strategy": { "kind": "existing_profile" }
+                }))
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                assert!(!pending.is_finished(), "prepare must wait for a CDP reply");
+                if f.state
+                    .lock()
+                    .unwrap()
+                    .calls
+                    .iter()
+                    .any(|(_, method, _)| method == "Target.getTargets")
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the loopback server must observe the pending probe");
+        pending.abort();
+        assert!(pending.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while f.engine.pool.shared_socket_holders(&url).await != with_peer.then_some(1) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("cancelling a pending probe must release its holder");
+        if let Some(peer) = peer {
+            let retained = f.engine.pool.get_existing(&url, u64::MAX).await.unwrap();
+            assert!(Arc::ptr_eq(&peer, &retained));
+            assert!(!retained.is_closed());
+            f.state.lock().unwrap().silent_get_targets = false;
+            retained
+                .call(None, "Target.getTargets", json!({}))
+                .await
+                .unwrap();
+            f.engine.pool.release_existing(&url, u64::MAX).await;
+        }
+        crate::session::fire_session_end("prepare-cancelled-probe");
+    }
+}
+
+#[tokio::test]
+async fn accepted_consent_retry_also_requires_a_successful_prepare_probe() {
+    let ready = Arc::new(tokio::sync::Notify::new());
+    let focus = Arc::new(FixtureFocus {
+        accept_consent: true,
+        consent_response_ready: Some(ready.clone()),
+        ..Default::default()
+    });
+    let (f, _) = protected_existing_profile_fixture_with_consent(focus.clone(), false).await;
+    {
+        let mut state = f.state.lock().unwrap();
+        state.fail_get_targets = true;
+        // Each probe can reply only after its consent action is observed.
+        // Both WebSocket handshakes themselves succeed.
+        state.probe_reply_ready = Some(ready);
+    }
+    let result = BrowserPrepareTool::new(f.engine.clone())
+        .invoke(json!({
+            "pid": 1, "window_id": 7, "session": "prepare-probe-retry",
+            "_transport_session_id": "prepare-probe-retry",
+            "strategy": { "kind": "existing_profile" }
+        }))
+        .await;
+    let result = structured(&result);
+    assert_eq!(result["status"], "refused", "{result}");
+    assert_eq!(result["refusal"]["code"], "browser_reconnect_exhausted");
+    assert_eq!(result["refusal"]["detail"]["retried_after_consent"], true);
+    assert_eq!(result["refusal"]["detail"]["fresh_claim_failed"], true);
+    assert_eq!(
+        result["refusal"]["detail"]["displayed_consent_prompt"],
+        true
+    );
+    assert_eq!(*focus.consent_attempts.lock().unwrap(), vec![1, 2]);
+    assert_eq!(f._server.accepted_connections(), 2);
+    assert_eq!(
+        f.engine
+            .pool
+            .shared_socket_holders(&f._server.ws_url())
+            .await,
+        None
+    );
+    assert!(f
+        .engine
+        .existing_profile_grant("prepare-probe-retry", Some("prepare-probe-retry"), 1)
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
 async fn approved_existing_profile_tools_stay_within_the_reviewed_cdp_surface() {
     const TRANSPORT: &str = "transport-v2-method-policy";
     let (f, _) = protected_existing_profile_fixture().await;
@@ -1507,50 +1264,23 @@ async fn approved_existing_profile_tools_stay_within_the_reviewed_cdp_surface() 
     let target = bound["target_id"].as_str().unwrap().to_owned();
     let tab = bound["tabs"][0]["tab_id"].as_str().unwrap().to_owned();
 
-    let snap = snapshot(&f, &target, &tab).await;
-    let button = ref_of(&snap, "main", "main-btn");
-    let input = ref_of(&snap, "main", "Shadow Input");
-    let clicked = BrowserClickTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target,
-            "tab_id": tab,
-            "ref": button,
-            "input_route": "dom_event",
-            "session": SESSION
-        }))
-        .await;
-    assert_eq!(
-        clicked
-            .action_record
-            .as_ref()
-            .expect("click action record")
-            .effect,
-        crate::action_record::ActionEffect::Confirmed
-    );
-    let typed = BrowserTypeTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target,
-            "tab_id": tab,
-            "ref": input,
-            "text": "policy-check",
-            "session": SESSION
-        }))
-        .await;
-    assert_eq!(structured(&typed)["status"], "ok", "{}", structured(&typed));
-    let navigated = BrowserNavigateTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target,
-            "tab_id": tab,
-            "url": "https://fixture.test/policy-check",
-            "session": SESSION
-        }))
-        .await;
-    assert_eq!(
-        structured(&navigated)["status"],
-        "ok",
-        "{}",
-        structured(&navigated)
-    );
+    let tool = BrowserCdpTool::new(f.engine.clone());
+    for (method, params) in [
+        (
+            "Runtime.evaluate",
+            json!({"expression":"document.visibilityState === 'visible'"}),
+        ),
+        ("Input.insertText", json!({"text":"policy-check"})),
+        (
+            "Page.navigate",
+            json!({"url":"https://fixture.test/policy-check"}),
+        ),
+    ] {
+        let result = tool.invoke(json!({
+            "target_id": target, "tab_id": tab, "session": SESSION, "method": method, "params":params,
+        })).await;
+        assert_eq!(structured(&result)["status"], "ok", "{method}");
+    }
 
     let forbidden = [
         "Runtime.enable",
@@ -1683,6 +1413,50 @@ async fn protected_provider_accepts_exact_attach_and_session_end_revokes_the_gra
 }
 
 #[tokio::test]
+async fn an_attach_the_browser_answers_with_403_is_consent_revoked_after_one_dial() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_url = format!(
+        "ws://127.0.0.1:{}/devtools/browser/declined",
+        listener.local_addr().unwrap().port()
+    );
+    let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = dials.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            counted.fetch_add(1, Ordering::SeqCst);
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request).await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        }
+    });
+    let state = Arc::new(StdMutex::new(FixtureState::default()));
+    let server = MockCdpServer::start(fixture_handler(state.clone())).await;
+    let (f, _provider) =
+        protected_existing_profile_fixture_at(ws_url, state, server, Default::default(), false);
+
+    let prepare = BrowserPrepareTool::new(f.engine.clone())
+        .invoke(json!({
+            "pid": 1,
+            "window_id": 7,
+            "session": "declined-prompt",
+            "_transport_session_id": "declined-prompt-transport",
+            "strategy": { "kind": "existing_profile" }
+        }))
+        .await;
+
+    let prepared = structured(&prepare);
+    assert_eq!(
+        prepared["refusal"]["code"], "browser_consent_revoked",
+        "{prepared}"
+    );
+    assert_eq!(dials.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn approved_existing_profile_setup_reports_exact_side_effects() {
     let (f, setup_invoked) = existing_profile_setup_fixture().await;
     let prepare = BrowserPrepareTool::new(f.engine.clone())
@@ -1713,6 +1487,48 @@ async fn approved_existing_profile_setup_reports_exact_side_effects() {
         }))
         .await;
     assert_eq!(structured(&state)["status"], "ok", "{}", structured(&state));
+}
+
+#[tokio::test]
+async fn manual_setup_precedes_foreground_advice_and_never_opens_setup_ui() {
+    for (endpoint_ready, frontmost, expected) in [
+        (false, 99, "browser_requires_setup"),
+        (false, 1, "browser_requires_setup"),
+        (true, 99, "background_unavailable"),
+        (true, 1, "attached_existing_profile"),
+    ] {
+        let (f, _, provider) = attach_fixture(FixtureFocus {
+            product: Some(BrowserProduct::Helium),
+            endpoint_ready,
+            attach_activates_browser: true,
+            frontmost: StdMutex::new(Some(frontmost)),
+            ..FixtureFocus::default()
+        })
+        .await;
+        let result = BrowserPrepareTool::new(f.engine.clone())
+            .invoke(json!({
+                "pid":1, "window_id":7, "session":SESSION,
+                "strategy":{"kind":"existing_profile"}
+            }))
+            .await;
+        let data = structured(&result);
+        assert!(!f.setup_invoked.load(Ordering::SeqCst));
+        if expected == "attached_existing_profile" {
+            assert_eq!(data["action"], expected, "{data}");
+        } else {
+            assert_eq!(data["refusal"]["code"], expected, "{data}");
+            assert!(!provider.consent_seen.load(Ordering::SeqCst));
+            assert!(f.state.lock().unwrap().calls.is_empty());
+        }
+        if !endpoint_ready {
+            let message = data["refusal"]["message"].as_str().unwrap();
+            assert!(
+                message.contains("helium://inspect/#remote-debugging"),
+                "{message}"
+            );
+            assert!(!message.contains("foreground"));
+        }
+    }
 }
 
 #[tokio::test]
@@ -1774,6 +1590,33 @@ async fn background_existing_profile_attach_runs_guarded_when_the_browser_is_off
     // The user's app is brought back if the browser is left in front.
     assert_eq!(*focus.restores.lock().unwrap(), vec![(99, 1)]);
     assert_eq!(prepared["side_effects"]["restored_frontmost_app"], true);
+    // The browser came forward on its own while the guard ran (trycua/cua#4810).
+    assert_eq!(prepared["side_effects"]["foregrounded_window"], true);
+}
+
+#[tokio::test]
+async fn guarded_existing_profile_attach_reports_a_reverted_activation_without_its_notice() {
+    // The guard reverted the browser's activation before the platform's
+    // activation notice arrived.
+    let (f, _, _) = attach_fixture(FixtureFocus {
+        attach_activates_browser: true,
+        frontmost: StdMutex::new(Some(99)),
+        browser_off_space: true,
+        activation_notice_late: true,
+        ..FixtureFocus::default()
+    })
+    .await;
+    let result = BrowserPrepareTool::new(f.engine.clone())
+        .invoke(json!({
+            "pid": 1,
+            "window_id": 7,
+            "session": SESSION,
+            "strategy": { "kind": "existing_profile" }
+        }))
+        .await;
+    let prepared = structured(&result);
+    assert_eq!(prepared["status"], "ok", "{prepared}");
+    assert_eq!(prepared["side_effects"]["foregrounded_window"], true);
 }
 
 #[tokio::test]
@@ -1828,7 +1671,33 @@ async fn existing_profile_attach_proceeds_when_the_browser_is_already_in_front()
     assert_eq!(prepared["status"], "ok", "{prepared}");
     assert!(f.setup_invoked.load(Ordering::SeqCst));
     assert_eq!(prepared["side_effects"]["restored_frontmost_app"], false);
+    // Already in front, so the attach did not bring it forward.
+    assert_eq!(prepared["side_effects"]["foregrounded_window"], false);
     assert!(focus.restores.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn existing_profile_attach_reports_a_browser_that_came_forward_again() {
+    // The browser is in front when the call starts, the user switches away
+    // while it is pending, and the browser brings itself forward again.
+    let (f, _, _) = attach_fixture(FixtureFocus {
+        attach_activates_browser: true,
+        frontmost: StdMutex::new(Some(1)),
+        user_switched_away_to: Some(99),
+        ..FixtureFocus::default()
+    })
+    .await;
+    let result = BrowserPrepareTool::new(f.engine.clone())
+        .invoke(json!({
+            "pid": 1,
+            "window_id": 7,
+            "session": SESSION,
+            "strategy": { "kind": "existing_profile" }
+        }))
+        .await;
+    let prepared = structured(&result);
+    assert_eq!(prepared["status"], "ok", "{prepared}");
+    assert_eq!(prepared["side_effects"]["foregrounded_window"], true);
 }
 
 #[tokio::test]
@@ -1847,7 +1716,35 @@ async fn foreground_existing_profile_attach_brings_the_previous_app_back() {
     assert_eq!(prepared["status"], "ok", "{prepared}");
     assert!(f.setup_invoked.load(Ordering::SeqCst));
     assert_eq!(prepared["side_effects"]["restored_frontmost_app"], true);
+    // The browser came to the front during setup, outside any setup step
+    // that reports it (trycua/cua#4810).
+    assert_eq!(prepared["side_effects"]["foregrounded_window"], true);
     assert_eq!(*focus.restores.lock().unwrap(), vec![(99, 1)]);
+}
+
+#[tokio::test]
+async fn foreground_existing_profile_attach_reports_a_browser_that_lost_the_front_again() {
+    // The browser comes forward during setup, then the user switches to
+    // another app before the attach returns.
+    let (f, _, _) = attach_fixture(FixtureFocus {
+        attach_activates_browser: true,
+        frontmost: StdMutex::new(Some(99)),
+        user_switches_to: Some(42),
+        ..FixtureFocus::default()
+    })
+    .await;
+    let result = BrowserPrepareTool::new(f.engine.clone())
+        .invoke(json!({
+            "pid": 1,
+            "window_id": 7,
+            "session": SESSION,
+            "delivery_mode": "foreground",
+            "strategy": { "kind": "existing_profile" }
+        }))
+        .await;
+    let prepared = structured(&result);
+    assert_eq!(prepared["status"], "ok", "{prepared}");
+    assert_eq!(prepared["side_effects"]["foregrounded_window"], true);
 }
 
 #[tokio::test]
@@ -2022,62 +1919,6 @@ async fn declined_consent_rolls_back_pending_setup_before_refusing() {
     );
 }
 
-async fn snapshot(f: &Fixture, target_id: &str, tab_id: &str) -> Value {
-    let tool = GetBrowserStateTool::new(f.engine.clone());
-    let result = tool
-        .invoke(json!({ "target_id": target_id, "tab_id": tab_id, "session": SESSION }))
-        .await;
-    structured(&result).clone()
-}
-
-async fn semantic_snapshot(f: &Fixture, target_id: &str, tab_id: &str) -> Value {
-    let tool = GetBrowserStateTool::new(f.engine.clone());
-    let result = tool
-        .invoke(json!({
-            "target_id": target_id,
-            "tab_id": tab_id,
-            "session": SESSION,
-            "snapshot_format": "semantic_v2"
-        }))
-        .await;
-    structured(&result).clone()
-}
-
-async fn semantic_snapshot_with(f: &Fixture, target_id: &str, tab_id: &str, extra: Value) -> Value {
-    let mut args = json!({
-        "target_id": target_id,
-        "tab_id": tab_id,
-        "session": SESSION,
-        "snapshot_format": "semantic_v2"
-    });
-    args.as_object_mut()
-        .unwrap()
-        .extend(extra.as_object().unwrap().clone());
-    let result = GetBrowserStateTool::new(f.engine.clone())
-        .invoke(args)
-        .await;
-    structured(&result).clone()
-}
-
-/// The `ref` string of the first snapshot entry in the given frame kind
-/// with the given backing label fragment (or any, if empty).
-fn ref_of(snapshot: &Value, frame: &str, label_fragment: &str) -> String {
-    snapshot["refs"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|r| {
-            r["frame"] == frame
-                && (label_fragment.is_empty()
-                    || r["label"].as_str().unwrap_or("").contains(label_fragment))
-        })
-        .unwrap_or_else(|| panic!("no {frame} ref with label ~{label_fragment:?}: {snapshot}"))
-        ["ref"]
-        .as_str()
-        .unwrap()
-        .to_owned()
-}
-
 fn recorded_calls(f: &Fixture, method: &str) -> Vec<(Option<String>, Value)> {
     f.state
         .lock()
@@ -2089,461 +1930,123 @@ fn recorded_calls(f: &Fixture, method: &str) -> Vec<(Option<String>, Value)> {
         .collect()
 }
 
-// ── Snapshot composition ─────────────────────────────────────────────────────
-
 #[tokio::test]
-async fn snapshot_composes_shadow_iframe_and_oopif_refs() {
-    let f = fixture().await;
-    let (target, tab) = bind(&f).await;
-    let snap = snapshot(&f, &target, &tab).await;
-
-    assert_eq!(snap["status"], "ok", "{snap}");
-    let frames: Vec<&str> = snap["refs"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| r["frame"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        frames,
-        vec!["main", "main", "main", "iframe", "oopif"],
-        "main button + shadow input + plain input, iframe button, oopif input: {snap}"
-    );
-    assert_eq!(snap["oopif"]["status"], "attached");
-    assert_eq!(snap["oopif"]["frames"], 1);
-    assert_eq!(snap["truncated"], false);
-
-    // Composed shadow content keeps its labels; user-agent shadow
-    // internals (backend 22, role=button) must not have been minted.
-    let labels: Vec<&str> = snap["refs"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| r["label"].as_str().unwrap_or(""))
-        .collect();
-    assert!(labels.iter().any(|l| l.contains("Shadow Input")), "{snap}");
-    assert!(
-        !labels.iter().any(|l| l.contains("role=button")),
-        "user-agent shadow content leaked: {snap}"
-    );
-}
-
-#[tokio::test]
-async fn semantic_snapshot_refreshes_bind_time_title_from_main_document() {
-    let f = fixture_with(|st| st.semantic_large_page = true).await;
-    let (target, tab) = bind(&f).await;
-    let snap = semantic_snapshot(&f, &target, &tab).await;
-
-    assert_eq!(snap["status"], "ok", "{snap}");
-    assert_eq!(snap["page"]["title"], "Fixture inbox", "{snap}");
-}
-
-#[tokio::test]
-async fn semantic_snapshot_keeps_visible_content_after_hidden_node_pressure() {
-    let f = fixture_with(|st| st.semantic_large_page = true).await;
-    let (target, tab) = bind(&f).await;
-    let snap = semantic_snapshot(&f, &target, &tab).await;
-
-    assert_eq!(snap["status"], "ok", "{snap}");
-    assert_eq!(snap["snapshot"]["format"], "semantic_v2", "{snap}");
-    assert!(
-        snap["outline"]
-            .as_str()
-            .is_some_and(|outline| outline.contains("Visible message")
-                && outline.contains("Please review the attached fixture report.")),
-        "visible semantic content was omitted: {snap}"
-    );
-    let refs = snap["refs"].as_array().expect("semantic refs");
-    assert!(
-        refs.iter().any(|entry| entry["name"] == "Reply"
-            && entry["actions"]
-                .as_array()
-                .is_some_and(|actions| actions.iter().any(|action| action == "click"))),
-        "visible Reply action was omitted: {snap}"
-    );
-    assert!(
-        refs.iter().any(|entry| entry["name"] == "Reply body"
-            && entry["actions"]
-                .as_array()
-                .is_some_and(|actions| actions.iter().any(|action| action == "type"))),
-        "visible editor was omitted: {snap}"
-    );
-    assert!(
-        refs.iter().all(|entry| !entry["name"]
-            .as_str()
-            .unwrap_or("")
-            .starts_with("Retained control")),
-        "CSS-hidden retained controls leaked into refs: {snap}"
-    );
-    assert_eq!(snap["snapshot"]["omitted"]["css_hidden"], 320);
-}
-
-#[tokio::test]
-async fn semantic_snapshot_can_capture_an_inactive_tab_without_activation_calls() {
-    let f = fixture().await;
-    let (target, tab) = bind(&f).await;
-    let result = GetBrowserStateTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target,
-            "tab_id": tab,
-            "session": SESSION,
-            "snapshot_format": "semantic_v2",
-            "include_screenshot": true
-        }))
-        .await;
-    let snapshot = structured(&result);
-    assert_eq!(snapshot["status"], "ok", "{snapshot}");
-    assert_eq!(snapshot["screenshot"]["mime_type"], "image/png");
-    assert_eq!(snapshot["screenshot"]["width"], 1);
-    assert_eq!(snapshot["screenshot"]["height"], 1);
-    assert_eq!(snapshot["screenshot"]["source"], "cdp_tab");
-    assert_eq!(snapshot["screenshot_width"], 1);
-    assert_eq!(snapshot["screenshot_height"], 1);
-    assert_eq!(snapshot["screenshot_mime_type"], "image/png");
-    assert_eq!(
-        snapshot["screenshot"]["coordinate_space"],
-        "viewport_css_px"
-    );
-    assert_eq!(snapshot["screenshot"]["viewport_css_width"], 800.0);
-    assert_eq!(snapshot["screenshot"]["viewport_css_height"], 600.0);
-    assert_eq!(snapshot["screenshot"]["pixel_to_css_scale_x"], 800.0);
-    assert_eq!(snapshot["screenshot"]["pixel_to_css_scale_y"], 600.0);
-    assert!(result.content.iter().any(|content| matches!(
-        content,
-        Content::Image { mime_type, .. } if mime_type == "image/png"
-    )));
-
-    let state = f.state.lock().unwrap();
-    assert!(state.calls.iter().any(|(_, method, params)| {
-        method == "Page.captureScreenshot"
-            && params["format"] == "png"
-            && params["fromSurface"] == true
-            && params["captureBeyondViewport"] == false
-            && params["clip"]["x"] == 0.0
-            && params["clip"]["y"] == 0.0
-            && params["clip"]["width"] == 800.0
-            && params["clip"]["height"] == 600.0
-            && params["clip"]["scale"] == 1.0
-    }));
-    assert!(state.calls.iter().all(|(_, method, _)| {
-        method != "Target.activateTarget" && method != "Page.bringToFront"
-    }));
-}
-
-#[tokio::test]
-async fn semantic_background_tab_without_layout_reports_not_rendered() {
-    let visible = fixture_with(|st| st.oopif_present = false).await;
-    let (target, tab) = bind(&visible).await;
-    let visible_snap = semantic_snapshot(&visible, &target, &tab).await;
-
+async fn pdf_viewer_ax_is_scoped_to_the_verified_tab_and_preserves_the_raw_tree() {
     let f = fixture_with(|st| {
-        st.oopif_present = false;
-        st.tab_visible = false;
+        st.pdf_viewer = true;
+        st.emit_rogue_attach = true;
     })
     .await;
     let (target, tab) = bind(&f).await;
-    let snap = semantic_snapshot(&f, &target, &tab).await;
-
-    assert_eq!(snap["status"], "ok", "{snap}");
-    assert_eq!(snap["snapshot"]["complete"], false, "{snap}");
-    assert_eq!(snap["snapshot"]["omitted"]["not_rendered"], 1, "{snap}");
-    assert!(snap["snapshot"]["hint"].is_string(), "{snap}");
-    assert_eq!(snap["outline"], visible_snap["outline"]);
-    let without_ref_ids = |refs: &Value| {
-        let mut refs = refs.clone();
-        for entry in refs.as_array_mut().unwrap() {
-            entry.as_object_mut().unwrap().remove("ref");
-        }
-        refs
-    };
-    assert_eq!(
-        without_ref_ids(&snap["refs"]),
-        without_ref_ids(&visible_snap["refs"])
-    );
-    assert_eq!(
-        without_ref_ids(&snap["content_refs"]),
-        without_ref_ids(&visible_snap["content_refs"])
-    );
-    for method in [
-        "Page.bringToFront",
-        "Target.activateTarget",
-        "Page.setWebLifecycleState",
-        "Emulation.setFocusEmulationEnabled",
-    ] {
-        assert!(recorded_calls(&f, method).is_empty(), "{method} was called");
+    let tool = BrowserCdpTool::new(f.engine.clone());
+    let mut args = json!({
+        "target_id":target, "tab_id":tab, "session":SESSION, "method":"Accessibility.getFullAXTree"
+    });
+    for _ in 0..2 {
+        let reply = tool.invoke(args.clone()).await;
+        let data = structured(&reply);
+        assert_eq!(data["result"]["nodes"][0]["role"]["value"], "Iframe");
+        assert_eq!(
+            data["pdf_viewer"]["nodes"][1]["name"]["value"],
+            "Embedded input"
+        );
     }
+    args["params"] = json!({"frameId":"F_MAIN"});
+    let reply = tool.invoke(args).await;
+    let data = structured(&reply);
+    assert!(data.get("pdf_viewer").is_none());
+    let auto = recorded_calls(&f, "Target.setAutoAttach");
+    assert_eq!(auto.len(), 4);
+    assert_eq!(auto.last().unwrap().1["autoAttach"], false);
+    let trees = recorded_calls(&f, "Accessibility.getFullAXTree");
+    assert_eq!(trees.len(), 5);
+    assert!(trees[1].0.as_deref().unwrap().starts_with("oopif-sess-"));
+    assert!(trees[3].0.as_deref().unwrap().starts_with("oopif-sess-"));
 }
 
 #[tokio::test]
-async fn semantic_background_tab_with_layout_is_not_flagged() {
-    let f = fixture_with(|st| {
-        st.semantic_large_page = true;
-        st.tab_visible = false;
-    })
-    .await;
-    let (target, tab) = bind(&f).await;
-    let snap = semantic_snapshot(&f, &target, &tab).await;
-
-    assert_eq!(snap["status"], "ok", "{snap}");
-    assert_eq!(snap["snapshot"]["omitted"]["not_rendered"], 0, "{snap}");
-    assert_eq!(snap["snapshot"]["hint"], Value::Null, "{snap}");
-    assert_eq!(snap["snapshot"]["omitted"]["css_hidden"], 320);
-    assert!(recorded_calls(&f, "Runtime.evaluate").is_empty());
-}
-
-#[tokio::test]
-async fn semantic_background_tab_with_faded_in_wrapper_is_not_flagged() {
-    let f = fixture_with(|st| {
-        st.semantic_large_page = true;
-        st.semantic_html_style = "opacity: 0.98; transition: opacity 0.3s".into();
-        st.oopif_present = false;
-        st.tab_visible = false;
-    })
-    .await;
-    let (target, tab) = bind(&f).await;
-    let snap = semantic_snapshot(&f, &target, &tab).await;
-
-    assert_eq!(snap["status"], "ok", "{snap}");
-    assert_eq!(snap["snapshot"]["omitted"]["not_rendered"], 0, "{snap}");
-    assert_eq!(snap["snapshot"]["omitted"]["css_hidden"], 320, "{snap}");
-    let outline = snap["outline"].as_str().unwrap();
-    assert!(outline.contains("Reply body"), "{outline}");
-    assert!(!outline.contains("Retained control"), "{outline}");
-}
-
-#[tokio::test]
-async fn semantic_background_tab_with_rendered_oopif_is_not_flagged() {
-    let f = fixture_with(|st| st.tab_visible = false).await;
-    let (target, tab) = bind(&f).await;
-    let snap = semantic_snapshot(&f, &target, &tab).await;
-
-    assert_eq!(snap["status"], "ok", "{snap}");
-    assert_eq!(snap["oopif"]["frames"], 1, "{snap}");
-    assert_eq!(snap["snapshot"]["omitted"]["not_rendered"], 0, "{snap}");
-    assert_eq!(snap["snapshot"]["hint"], Value::Null, "{snap}");
-}
-
-#[tokio::test]
-async fn semantic_visible_tab_without_layout_is_not_flagged() {
-    let f = fixture_with(|st| st.oopif_present = false).await;
-    let (target, tab) = bind(&f).await;
-    let snap = semantic_snapshot(&f, &target, &tab).await;
-
-    assert_eq!(snap["status"], "ok", "{snap}");
-    assert_eq!(snap["snapshot"]["complete"], true, "{snap}");
-    assert_eq!(snap["snapshot"]["omitted"]["not_rendered"], 0, "{snap}");
-    assert_eq!(snap["snapshot"]["hint"], Value::Null, "{snap}");
-    let probes = recorded_calls(&f, "Runtime.evaluate");
-    assert_eq!(probes.len(), 1, "{probes:?}");
-    assert_eq!(
-        probes[0].1["expression"],
-        "document.visibilityState === 'visible'"
-    );
-}
-
-#[tokio::test]
-async fn semantic_snapshot_does_not_capture_unless_requested() {
+async fn raw_tab_commands_keep_one_attachment_and_revalidate_every_call() {
     let f = fixture().await;
     let (target, tab) = bind(&f).await;
-    let snapshot = semantic_snapshot(&f, &target, &tab).await;
-    assert_eq!(snapshot["status"], "ok", "{snapshot}");
-    assert_eq!(snapshot["screenshot"], Value::Null);
-    assert_eq!(snapshot["screenshot_width"], Value::Null);
-    assert_eq!(snapshot["screenshot_height"], Value::Null);
-    assert_eq!(snapshot["screenshot_mime_type"], Value::Null);
-    assert!(recorded_calls(&f, "Page.captureScreenshot").is_empty());
-}
-
-#[tokio::test]
-async fn requested_tab_screenshot_maps_non_unit_png_pixels_to_viewport_css() {
-    let f = fixture_with(|state| {
-        state.viewport_css_width = 2.0;
-        state.viewport_css_height = 1.0;
-        state.screenshot_data = screenshot_png_base64(4, 2);
-    })
-    .await;
-    let (target, tab) = bind(&f).await;
-    let result = GetBrowserStateTool::new(f.engine.clone())
+    let tool = BrowserCdpTool::new(f.engine.clone());
+    let args = json!({
+        "target_id":target, "tab_id":tab, "session":SESSION,
+        "method":"Runtime.evaluate", "params":{"expression":"document.visibilityState === 'visible'"}
+    });
+    let first = tool.invoke(args.clone()).await;
+    assert_eq!(structured(&first)["result"]["result"]["value"], true);
+    let refreshed = GetBrowserStateTool::new(f.engine.clone())
         .invoke(json!({
-            "target_id": target,
-            "tab_id": tab,
-            "session": SESSION,
-            "snapshot_format": "dom_refs_v1",
-            "include_screenshot": true
+            "session": SESSION, "pid":1, "window_id":7, "refresh_target_id":target
         }))
         .await;
-    let snapshot = structured(&result);
-    assert_eq!(snapshot["status"], "ok", "{snapshot}");
-    assert_eq!(snapshot["screenshot_width"], 4);
-    assert_eq!(snapshot["screenshot_height"], 2);
-    assert_eq!(snapshot["screenshot_mime_type"], "image/png");
-    assert_eq!(snapshot["screenshot"]["viewport_css_width"], 2.0);
-    assert_eq!(snapshot["screenshot"]["viewport_css_height"], 1.0);
-    assert_eq!(snapshot["screenshot"]["pixel_to_css_scale_x"], 0.5);
-    assert_eq!(snapshot["screenshot"]["pixel_to_css_scale_y"], 0.5);
-    let capture = recorded_calls(&f, "Page.captureScreenshot");
-    assert_eq!(capture.len(), 1, "{capture:?}");
-    assert_eq!(capture[0].1["clip"]["width"], 2.0);
-    assert_eq!(capture[0].1["clip"]["height"], 1.0);
-    assert_eq!(capture[0].1["clip"]["scale"], 1.0);
-}
-
-#[tokio::test]
-async fn requested_tab_screenshot_refuses_invalid_viewport_metrics_before_capture() {
-    let f = fixture_with(|state| state.viewport_css_width = 0.0).await;
-    let (target, tab) = bind(&f).await;
-    let result = GetBrowserStateTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target,
-            "tab_id": tab,
-            "session": SESSION,
-            "snapshot_format": "dom_refs_v1",
-            "include_screenshot": true
-        }))
-        .await;
-    let refusal = structured(&result);
-    assert_eq!(refusal["status"], "refused", "{refusal}");
-    assert_eq!(refusal["refusal"]["code"], "browser_route_unavailable");
-    assert!(recorded_calls(&f, "Page.captureScreenshot").is_empty());
-}
-
-#[tokio::test]
-async fn requested_tab_screenshot_refuses_malformed_image_data() {
-    let f = fixture_with(|state| state.screenshot_data = "not-base64".into()).await;
-    let (target, tab) = bind(&f).await;
-    let result = GetBrowserStateTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target,
-            "tab_id": tab,
-            "session": SESSION,
-            "snapshot_format": "semantic_v2",
-            "include_screenshot": true
-        }))
-        .await;
-    let refusal = structured(&result);
-    assert_eq!(refusal["status"], "refused", "{refusal}");
-    assert_eq!(refusal["refusal"]["code"], "browser_route_unavailable");
-    assert!(result
-        .content
-        .iter()
-        .all(|content| !matches!(content, Content::Image { .. })));
-}
-
-#[tokio::test]
-async fn semantic_continuation_is_opaque_single_use_and_reaches_offscreen_content() {
-    let f = fixture_with(|st| st.semantic_large_page = true).await;
-    let (target, tab) = bind(&f).await;
-    let first = semantic_snapshot(&f, &target, &tab).await;
-    let token = first["snapshot"]["continuation"]
-        .as_str()
-        .expect("large fixture continuation")
-        .to_owned();
-    assert!(token.starts_with("bc-"), "{first}");
-
-    let continued = semantic_snapshot_with(&f, &target, &tab, json!({"continuation": token})).await;
-    assert_eq!(continued["status"], "ok", "{continued}");
-    assert_eq!(continued["snapshot"]["scope"], "continuation");
-    assert_eq!(continued["page"]["title"], "Fixture inbox", "{continued}");
-    assert!(
-        continued["refs"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|entry| { entry["name"] == "Archive item 304" }),
-        "last offscreen action was not reachable: {continued}"
-    );
-
-    let reused = semantic_snapshot_with(&f, &target, &tab, json!({"continuation": token})).await;
-    assert_eq!(reused["status"], "refused", "{reused}");
-    assert_eq!(reused["refusal"]["code"], "browser_ref_stale");
-}
-
-#[tokio::test]
-async fn newer_semantic_snapshot_invalidates_prior_continuations() {
-    let f = fixture_with(|st| st.semantic_large_page = true).await;
-    let (target, tab) = bind(&f).await;
-    let first = semantic_snapshot(&f, &target, &tab).await;
-    let token = first["snapshot"]["continuation"]
-        .as_str()
-        .expect("large fixture continuation")
-        .to_owned();
-    let newer = semantic_snapshot(&f, &target, &tab).await;
-    assert_eq!(newer["status"], "ok", "{newer}");
-
-    let stale = semantic_snapshot_with(&f, &target, &tab, json!({"continuation": token})).await;
-    assert_eq!(stale["status"], "refused", "{stale}");
-    assert_eq!(stale["refusal"]["code"], "browser_ref_stale");
-}
-
-#[tokio::test]
-async fn main_frame_navigation_invalidates_semantic_continuations() {
-    let f = fixture_with(|st| st.semantic_large_page = true).await;
-    let (target, tab) = bind(&f).await;
-    let first = semantic_snapshot(&f, &target, &tab).await;
-    let token = first["snapshot"]["continuation"]
-        .as_str()
-        .expect("large fixture continuation")
-        .to_owned();
-
-    f.state.lock().unwrap().main_loader = "L_MAIN_2".into();
-
-    let stale = semantic_snapshot_with(&f, &target, &tab, json!({"continuation": token})).await;
-    assert_eq!(stale["status"], "refused", "{stale}");
-    assert_eq!(stale["refusal"]["code"], "browser_ref_stale");
-}
-
-#[tokio::test]
-async fn semantic_query_and_content_scope_are_read_only_and_precise() {
-    let f = fixture_with(|st| st.semantic_large_page = true).await;
-    let (target, tab) = bind(&f).await;
-    let queried =
-        semantic_snapshot_with(&f, &target, &tab, json!({"query": "Archive item 304"})).await;
-    assert_eq!(queried["snapshot"]["scope"], "query", "{queried}");
-    assert_eq!(queried["refs"].as_array().unwrap().len(), 1, "{queried}");
-    assert_eq!(queried["refs"][0]["name"], "Archive item 304");
-
-    let natural =
-        semantic_snapshot_with(&f, &target, &tab, json!({"query": "reply archive 304"})).await;
-    assert_eq!(natural["snapshot"]["scope"], "query", "{natural}");
-    assert_eq!(natural["refs"][0]["name"], "Archive item 304", "{natural}");
-    assert!(
-        natural["refs"]
-            .as_array()
-            .is_some_and(|refs| refs.iter().any(|entry| entry["name"] == "Reply")),
-        "{natural}"
-    );
-
-    let fresh = semantic_snapshot(&f, &target, &tab).await;
-    let heading_ref = fresh["content_refs"]
-        .as_array()
+    assert_eq!(structured(&refreshed)["tabs"][0]["tab_id"], tab);
+    assert_eq!(f.engine.store.target_count(SESSION), 1);
+    let mut nav = args.clone();
+    nav["method"] = json!("Page.navigate");
+    nav["params"] = json!({"url":"https://fixture.test/next"});
+    let scope = browser_protected_resource_scope(&f.engine, &nav)
+        .await
         .unwrap()
-        .iter()
-        .find(|entry| entry["name"] == "Visible message")
-        .and_then(|entry| entry["ref"].as_str())
-        .expect("heading content ref")
-        .to_owned();
-    let scoped = semantic_snapshot_with(&f, &target, &tab, json!({"scope_ref": heading_ref})).await;
-    assert_eq!(scoped["snapshot"]["scope"], "subtree", "{scoped}");
-    assert_eq!(scoped["refs"].as_array().unwrap().len(), 0, "{scoped}");
+        .unwrap();
+    assert_eq!(scope["requested_origin"], "https://fixture.test");
+    assert_eq!(scope["action_class"], "navigation");
+    let moved = tool.invoke(nav).await;
+    assert_eq!(structured(&moved)["result"]["loaderId"], "L_MAIN_NAVIGATED");
+    assert_eq!(recorded_calls(&f, "Target.attachToTarget").len(), 1);
+    assert!(recorded_calls(&f, "Target.getTargets").len() >= 4);
+    let first_session = &recorded_calls(&f, "Runtime.evaluate")[0].0;
+    assert!(first_session.is_some());
+    assert_eq!(&recorded_calls(&f, "Page.navigate")[0].0, first_session);
+    let mut denied = args.clone();
+    denied["method"] = json!("DOM.setFileInputFiles");
+    assert_eq!(tool.invoke(denied).await.is_error, Some(true));
+    assert!(recorded_calls(&f, "DOM.setFileInputFiles").is_empty());
+    let mut stale = args;
+    stale["session"] = json!("unrelated-session");
     assert_eq!(
-        scoped["content_refs"].as_array().unwrap().len(),
-        1,
-        "{scoped}"
+        structured(&tool.invoke(stale).await)["refusal"]["code"],
+        "browser_binding_stale"
     );
-    assert_eq!(scoped["content_refs"][0]["name"], "Visible message");
-    assert!(recorded_calls(&f, "Page.bringToFront").is_empty());
-    assert!(recorded_calls(&f, "Target.activateTarget").is_empty());
+    assert_eq!(recorded_calls(&f, "Runtime.evaluate").len(), 1);
+}
+
+#[tokio::test]
+async fn command_uses_ordered_main_frame_events_without_probing_or_replaying() {
+    let f = fixture().await;
+    let (target, tab) = bind(&f).await;
+    let tool = BrowserCdpTool::new(f.engine.clone());
+    let command = |expr: &str| {
+        json!({
+            "target_id":target, "tab_id":tab, "session":SESSION,
+            "method":"Runtime.evaluate", "params":{"expression":expr}
+        })
+    };
+    let result = tool.invoke(command("location.replace('/next')")).await;
+    let data = structured(&result);
+    assert_eq!(data["interrupted_by_navigation"], true, "{data}");
+    assert_eq!(data["nav_epoch"], 1);
+    let threw = tool
+        .invoke(command("throw Error('Execution context was destroyed')"))
+        .await;
+    assert_eq!(threw.is_error, Some(true));
+    assert_eq!(
+        recorded_calls(&f, "Page.setLifecycleEventsEnabled").len(),
+        1
+    );
+    assert!(recorded_calls(&f, "Page.getFrameTree").is_empty());
+    assert_eq!(recorded_calls(&f, "Runtime.evaluate").len(), 2);
 }
 
 #[tokio::test]
 async fn navigation_targets_an_inactive_tab_without_activating_it() {
     let f = fixture().await;
     let (target, tab) = bind(&f).await;
-    let result = BrowserNavigateTool::new(f.engine.clone())
+    let result = BrowserCdpTool::new(f.engine.clone())
         .invoke(json!({
             "target_id": target,
             "tab_id": tab,
-            "url": "https://fixture.test/background-navigation",
+            "method":"Page.navigate", "params":{"url": "https://fixture.test/background-navigation"},
             "session": SESSION,
         }))
         .await;
@@ -2561,231 +2064,6 @@ async fn navigation_targets_an_inactive_tab_without_activating_it() {
     );
     assert!(recorded_calls(&f, "Page.bringToFront").is_empty());
     assert!(recorded_calls(&f, "Target.activateTarget").is_empty());
-}
-
-#[tokio::test]
-async fn browser_visual_feedback_probes_live_tab_visibility_without_activating_it() {
-    let f = fixture_with(|state| state.tab_visible = false).await;
-    let (target, tab) = bind(&f).await;
-    let snap = snapshot(&f, &target, &tab).await;
-    let main_ref = ref_of(&snap, "main", "main-btn");
-
-    let result = BrowserClickTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target,
-            "tab_id": tab,
-            "ref": main_ref,
-            "input_route": "dom_event",
-            "session": SESSION,
-        }))
-        .await;
-
-    assert_eq!(
-        result.action_record.as_ref().map(|record| record.effect),
-        Some(crate::action_record::ActionEffect::Confirmed)
-    );
-    let visibility = recorded_calls(&f, "Runtime.evaluate");
-    assert_eq!(visibility.len(), 1, "{visibility:?}");
-    assert_eq!(
-        visibility[0].1["expression"],
-        "document.visibilityState === 'visible'"
-    );
-    assert_eq!(visibility[0].1["returnByValue"], true);
-    assert_eq!(visibility[0].1["awaitPromise"], false);
-    assert!(recorded_calls(&f, "Page.bringToFront").is_empty());
-    assert!(recorded_calls(&f, "Target.activateTarget").is_empty());
-}
-
-#[tokio::test]
-async fn semantic_refs_enforce_declared_action_kinds_before_delivery() {
-    let f = fixture_with(|st| st.semantic_large_page = true).await;
-    let (target, tab) = bind(&f).await;
-    let snap = semantic_snapshot(&f, &target, &tab).await;
-    let content_ref = snap["content_refs"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|entry| entry["name"] == "Visible message")
-        .and_then(|entry| entry["ref"].as_str())
-        .unwrap();
-    let click = BrowserClickTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target,
-            "tab_id": tab,
-            "session": SESSION,
-            "ref": content_ref,
-            "input_route": "dom_event"
-        }))
-        .await;
-    assert_eq!(
-        structured(&click)["refusal"]["code"],
-        "browser_action_unavailable"
-    );
-
-    let pointer = BrowserPointerTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target,
-            "tab_id": tab,
-            "session": SESSION,
-            "ref": content_ref,
-            "action": "hover",
-            "input_route": "dom_event"
-        }))
-        .await;
-    assert_eq!(
-        structured(&pointer)["refusal"]["code"],
-        "browser_action_unavailable"
-    );
-
-    let button_ref = snap["refs"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|entry| entry["name"] == "Reply")
-        .and_then(|entry| entry["ref"].as_str())
-        .unwrap();
-    let typed = BrowserTypeTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target,
-            "tab_id": tab,
-            "session": SESSION,
-            "ref": button_ref,
-            "text": "must not deliver"
-        }))
-        .await;
-    assert_eq!(
-        structured(&typed)["refusal"]["code"],
-        "browser_action_unavailable"
-    );
-    assert!(recorded_calls(&f, "Input.insertText").is_empty());
-    assert!(recorded_calls(&f, "Runtime.callFunctionOn").is_empty());
-}
-
-#[tokio::test]
-async fn semantic_snapshot_uses_bounded_dom_fallback_only_for_known_size_failures() {
-    let f = fixture_with(|st| {
-        st.semantic_large_page = true;
-        st.semantic_full_dom_fails = true;
-    })
-    .await;
-    let (target, tab) = bind(&f).await;
-    let snap = semantic_snapshot_with(&f, &target, &tab, json!({"query": "Reply"})).await;
-    assert_eq!(snap["status"], "ok", "{snap}");
-    assert_eq!(snap["snapshot"]["complete"], false, "{snap}");
-    let document_calls = recorded_calls(&f, "DOM.getDocument");
-    assert!(document_calls
-        .iter()
-        .any(|(_, params)| params["depth"] == -1));
-    assert!(document_calls
-        .iter()
-        .any(|(_, params)| params["depth"] == 256));
-    assert!(document_calls
-        .iter()
-        .any(|(_, params)| params["depth"] == 8));
-}
-
-#[tokio::test]
-async fn semantic_snapshot_uses_bounded_dom_fallback_for_full_tree_timeout() {
-    let f = fixture_with(|st| {
-        st.semantic_large_page = true;
-        st.semantic_full_dom_times_out = true;
-    })
-    .await;
-    let (target, tab) = bind(&f).await;
-    let snap = semantic_snapshot_with(&f, &target, &tab, json!({"query": "Reply"})).await;
-    assert_eq!(snap["status"], "ok", "{snap}");
-    assert_eq!(snap["snapshot"]["complete"], false, "{snap}");
-    let document_calls = recorded_calls(&f, "DOM.getDocument");
-    assert!(document_calls
-        .iter()
-        .any(|(_, params)| params["depth"] == -1));
-    assert!(document_calls
-        .iter()
-        .any(|(_, params)| params["depth"] == 8));
-    assert!(document_calls.iter().all(|(_, params)| {
-        params["depth"] == -1 || params["depth"].as_i64().is_some_and(|depth| depth <= 8)
-    }));
-}
-
-#[tokio::test]
-async fn semantic_snapshot_hydrates_truncated_fallback_branches() {
-    let f = fixture_with(|st| {
-        st.semantic_large_page = true;
-        st.semantic_full_dom_fails = true;
-        st.semantic_truncated_dom = true;
-    })
-    .await;
-    let (target, tab) = bind(&f).await;
-    let snap = semantic_snapshot_with(&f, &target, &tab, json!({"query": "Reply"})).await;
-    assert_eq!(snap["status"], "ok", "{snap}");
-    assert_eq!(snap["snapshot"]["complete"], false, "{snap}");
-    assert!(snap["refs"]
-        .as_array()
-        .is_some_and(|refs| refs.iter().any(|entry| entry["name"] == "Reply")));
-    assert!(recorded_calls(&f, "DOM.describeNode")
-        .iter()
-        .any(|(_, params)| params["backendNodeId"] == 999));
-}
-
-#[tokio::test]
-async fn unproven_oopif_capability_is_omitted_not_guessed() {
-    let f = fixture_with(|st| st.oopif_supported = false).await;
-    let (target, tab) = bind(&f).await;
-    let snap = snapshot(&f, &target, &tab).await;
-
-    assert_eq!(
-        snap["status"], "ok",
-        "capability gap is not an error: {snap}"
-    );
-    assert_eq!(snap["oopif"]["status"], "unsupported");
-    assert_eq!(snap["oopif"]["frames"], 0);
-    let frames: Vec<&str> = snap["refs"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| r["frame"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        frames,
-        vec!["main", "main", "main", "iframe"],
-        "OOPIF content omitted, everything provable kept: {snap}"
-    );
-}
-
-#[tokio::test]
-async fn rogue_attach_announcements_are_contained() {
-    let f = fixture_with(|st| st.emit_rogue_attach = true).await;
-    let (target, tab) = bind(&f).await;
-    let snap = snapshot(&f, &target, &tab).await;
-
-    let oopif_refs: Vec<&Value> = snap["refs"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|r| r["frame"] == "oopif")
-        .collect();
-    assert_eq!(
-        oopif_refs.len(),
-        1,
-        "only the child attached beneath the proven tab session mints refs: {snap}"
-    );
-    assert_eq!(snap["oopif"]["frames"], 1);
-
-    // The rogue/popup sessions must never have been spoken to.
-    let touched: Vec<String> = f
-        .state
-        .lock()
-        .unwrap()
-        .calls
-        .iter()
-        .filter_map(|(s, _, _)| s.clone())
-        .collect();
-    assert!(
-        !touched
-            .iter()
-            .any(|s| s == "rogue-sess" || s == "popup-sess"),
-        "core issued commands to an unproven session: {touched:?}"
-    );
 }
 
 #[tokio::test]
@@ -2869,8 +2147,6 @@ async fn owned_endpoint_transitions_refuse_before_dispatch() {
                 .endpoint_responses
                 .push_back(Ok(Some(endpoint.clone())));
             let (target, tab) = bind(&f).await;
-            let snapshot = snapshot(&f, &target, &tab).await;
-            let reference = ref_of(&snapshot, "main", "main-btn");
             let mut changed = endpoint;
             let (response, code) = match change {
                 "transport" => {
@@ -2894,17 +2170,14 @@ async fn owned_endpoint_transitions_refuse_before_dispatch() {
                     "browser_endpoint_owner_mismatch",
                 ),
                 _ => (
-                    Err(BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserRouteUnavailable,
-                        "unreadable profile",
-                    )),
+                    Err(BrowserRefusal::route_unavailable("unreadable profile")),
                     "browser_route_unavailable",
                 ),
             };
             f.state.lock().unwrap().endpoint_responses = [response].into();
-            let result = BrowserClickTool::new(f.engine.clone())
+            let result = BrowserCdpTool::new(f.engine.clone())
                 .invoke(json!({
-                    "target_id": target, "tab_id": tab, "ref": reference, "session": SESSION
+                    "target_id": target, "tab_id": tab, "method":"Input.dispatchMouseEvent", "params":{"type":"mouseMoved","x":1,"y":1}, "session": SESSION
                 }))
                 .await;
             assert_eq!(
@@ -2918,7 +2191,7 @@ async fn owned_endpoint_transitions_refuse_before_dispatch() {
     }
 }
 
-// ── Mutation routing + frame identity revalidation ──────────────────────────
+// Protected origin attestation and dialog handling.
 
 #[tokio::test]
 async fn protected_browser_scope_reproves_live_origin_and_omits_sensitive_url_text() {
@@ -2928,11 +2201,10 @@ async fn protected_browser_scope_reproves_live_origin_and_omits_sensitive_url_te
         "target_id": target,
         "tab_id": tab,
         "session": SESSION,
-        "x": 10,
-        "y": 20,
+        "method":"Runtime.evaluate",
     });
 
-    let first = browser_protected_resource_scope(&f.engine, &args, "browser_click")
+    let first = browser_protected_resource_scope(&f.engine, &args)
         .await
         .unwrap()
         .unwrap();
@@ -2941,15 +2213,10 @@ async fn protected_browser_scope_reproves_live_origin_and_omits_sensitive_url_te
         !first.to_string().contains("secret"),
         "the resource must not contain a full URL"
     );
-    let observation = browser_protected_resource_scope(&f.engine, &args, "get_browser_state")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(observation["action_class"], "page_observation");
-    assert_eq!(first["action_class"], "page_input");
+    assert_eq!(first["action_class"], "tab_cdp");
 
     f.state.lock().unwrap().main_url = "https://bank.example/transfer?secret=one-time-token".into();
-    let second = browser_protected_resource_scope(&f.engine, &args, "browser_click")
+    let second = browser_protected_resource_scope(&f.engine, &args)
         .await
         .unwrap()
         .unwrap();
@@ -2968,9 +2235,9 @@ async fn protected_browser_scope_reproves_live_origin_and_omits_sensitive_url_te
 async fn an_open_dialog_moves_the_origin_proof_off_the_blocked_renderer() {
     let f = fixture_with(|st| st.dialog_open = true).await;
     let (target, tab) = bind(&f).await;
-    let args = json!({ "target_id": target, "tab_id": tab, "session": SESSION, "x": 10, "y": 20 });
+    let args = json!({ "target_id": target, "tab_id": tab, "session": SESSION, "method":"Page.handleJavaScriptDialog" });
 
-    let scope = browser_protected_resource_scope(&f.engine, &args, "browser_click")
+    let scope = browser_protected_resource_scope(&f.engine, &args)
         .await
         .unwrap()
         .unwrap();
@@ -2981,7 +2248,7 @@ async fn an_open_dialog_moves_the_origin_proof_off_the_blocked_renderer() {
     );
     assert_eq!(recorded_calls(&f, "Target.getTargetInfo").len(), 1);
 
-    browser_protected_resource_scope(&f.engine, &args, "browser_click")
+    browser_protected_resource_scope(&f.engine, &args)
         .await
         .unwrap()
         .unwrap();
@@ -2993,31 +2260,44 @@ async fn an_open_dialog_moves_the_origin_proof_off_the_blocked_renderer() {
 }
 
 #[tokio::test]
-async fn browser_dialog_resubscribe_uses_the_short_dialog_deadline() {
-    let f = fixture_with(|st| st.page_enable_hangs = true).await;
+async fn cdp_only_resolves_dialogs_on_the_owning_session() {
+    let f = fixture_with(|st| st.dialog_open = true).await;
     let (target, tab) = bind(&f).await;
+    let tool = BrowserCdpTool::new(f.engine.clone());
+    let mut args = json!({"target_id":target,"tab_id":tab,"session":SESSION,"method":"Runtime.evaluate","params":{"expression":"document.visibilityState === 'visible'"}});
+    let blocked = tool.invoke(args.clone()).await;
+    let refusal = &structured(&blocked)["refusal"];
+    assert_eq!(refusal["code"], "browser_action_unavailable");
+    assert_eq!(refusal["detail"]["dialog"]["kind"], "alert");
+    assert!(recorded_calls(&f, "Runtime.evaluate").is_empty());
+    let close = json!({"target_id":target,"tab_id":tab,"session":SESSION,"method":"Page.handleJavaScriptDialog","params":{"accept":false}});
+    assert_eq!(
+        structured(&tool.invoke(close.clone()).await)["status"],
+        "ok"
+    );
+    assert_eq!(tool.invoke(close).await.is_error, Some(true));
+    assert_eq!(
+        recorded_calls(&f, "Page.handleJavaScriptDialog")[0].0,
+        recorded_calls(&f, "Page.enable")[0].0
+    );
+    assert_eq!(structured(&tool.invoke(args.take()).await)["status"], "ok");
+}
 
-    let started = std::time::Instant::now();
-    let inspected = BrowserDialogTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target, "tab_id": tab, "action": "inspect", "session": SESSION
-        }))
-        .await;
-    // Revalidation's attach spends one short deadline on its best-effort
-    // subscribe and the tool's retry spends one more; the 20 s CDP call
-    // timeout must never be reached.
-    let elapsed = started.elapsed();
-    assert!(
-        elapsed
-            < 2 * super::engine::DIALOG_SUBSCRIPTION_TIMEOUT + std::time::Duration::from_secs(2),
-        "browser_dialog must not wait out the CDP call timeout: {elapsed:?}"
+#[tokio::test]
+async fn trusted_input_respects_the_platform_background_limit() {
+    let f = fixture_with_platform(|_| {}, true).await;
+    let (target, tab) = bind(&f).await;
+    let tool = BrowserCdpTool::new(f.engine.clone());
+    let mut args = json!({"target_id":target,"tab_id":tab,"session":SESSION,"method":"Input.insertText","params":{"text":"ok"}});
+    let refused = tool.invoke(args.clone()).await;
+    assert_eq!(
+        structured(&refused)["refusal"]["code"],
+        "background_unavailable"
     );
-    assert!(
-        recorded_calls(&f, "Page.enable").len() >= 2,
-        "browser_dialog retries the subscription the attach could not complete"
-    );
-    let s = structured(&inspected);
-    assert_eq!(s["refusal"]["code"], "browser_action_unavailable", "{s}");
+    assert!(recorded_calls(&f, "Input.insertText").is_empty());
+    args["delivery_mode"] = json!("foreground");
+    assert_eq!(structured(&tool.invoke(args).await)["status"], "ok");
+    assert_eq!(recorded_calls(&f, "Input.insertText").len(), 1);
 }
 
 #[tokio::test]
@@ -3045,11 +2325,12 @@ async fn a_stale_binding_keeps_its_refusal_code_through_scope_attestation() {
     let args = json!({
         "target_id": "bt-gone",
         "tab_id": "tab-gone",
-        "ref": "p1:0",
+        "method":"Runtime.evaluate", "params":{"expression":"1"},
         "session": SESSION,
     });
 
-    for tool in ["get_browser_state", "browser_click"] {
+    {
+        let tool = "browser_cdp";
         let result = registry
             .invoke_with_context(tool, args.clone(), context.clone())
             .await;
@@ -3061,825 +2342,6 @@ async fn a_stale_binding_keeps_its_refusal_code_through_scope_attestation() {
         );
     }
 }
-
-#[tokio::test]
-async fn click_routes_oopif_refs_through_the_contained_child_session() {
-    let f = fixture().await;
-    let (target, tab) = bind(&f).await;
-    let snap = snapshot(&f, &target, &tab).await;
-    let oopif_ref = ref_of(&snap, "oopif", "ad-input");
-
-    let result = BrowserClickTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target, "tab_id": tab, "ref": oopif_ref, "session": SESSION
-        }))
-        .await;
-    let s = structured(&result);
-    assert_eq!(s["status"], "ok", "{s}");
-    assert_eq!(s["frame"], "oopif");
-    // Box-model center of backend 100 in the child session's space.
-    assert_eq!(s["x"], 1010.0);
-    assert_eq!(s["y"], 1005.0);
-
-    let mouse = recorded_calls(&f, "Input.dispatchMouseEvent");
-    assert!(!mouse.is_empty());
-    assert!(
-        mouse
-            .iter()
-            .all(|(sess, _)| sess.as_deref().unwrap_or("").starts_with("oopif-sess-")),
-        "OOPIF input must dispatch on the child session: {mouse:?}"
-    );
-    let focus_emulation = recorded_calls(&f, "Emulation.setFocusEmulationEnabled");
-    assert_eq!(focus_emulation.len(), 2);
-    assert_eq!(focus_emulation[0].1["enabled"], true);
-    assert_eq!(focus_emulation[1].1["enabled"], false);
-    assert!(recorded_calls(&f, "Page.bringToFront").is_empty());
-    assert!(recorded_calls(&f, "Target.activateTarget").is_empty());
-}
-
-#[tokio::test]
-async fn click_validates_same_process_iframe_loader_and_uses_the_tab_session() {
-    let f = fixture().await;
-    let (target, tab) = bind(&f).await;
-    let snap = snapshot(&f, &target, &tab).await;
-    let iframe_ref = ref_of(&snap, "iframe", "inner-btn");
-
-    let result = BrowserClickTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target, "tab_id": tab, "ref": iframe_ref, "session": SESSION
-        }))
-        .await;
-    let s = structured(&result);
-    assert_eq!(s["status"], "ok", "{s}");
-    assert_eq!(s["frame"], "iframe");
-
-    let mouse = recorded_calls(&f, "Input.dispatchMouseEvent");
-    assert!(
-        mouse
-            .iter()
-            .all(|(sess, _)| sess.as_deref().unwrap_or("").starts_with("tab-sess-")),
-        "same-process iframe input stays on the tab session: {mouse:?}"
-    );
-    assert!(
-        !recorded_calls(&f, "Page.getFrameTree").is_empty(),
-        "frame identity must have been re-proven"
-    );
-}
-
-#[tokio::test]
-async fn semantic_snapshot_reports_the_live_page_title() {
-    let f = fixture().await;
-    let (target, tab) = bind(&f).await;
-    let snap = semantic_snapshot(&f, &target, &tab).await;
-    assert_eq!(snap["status"], "ok", "{snap}");
-    assert_eq!(snap["page"]["title"], "Fixture after navigation", "{snap}");
-}
-
-#[tokio::test]
-async fn foreground_delivery_mode_accepts_window_activation_for_trusted_click() {
-    let f = fixture_with_platform(|_| {}, true).await;
-    let (target, tab) = bind(&f).await;
-    let snap = snapshot(&f, &target, &tab).await;
-    let main_ref = ref_of(&snap, "main", "main-btn");
-
-    let bad = BrowserClickTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target, "tab_id": tab, "ref": main_ref,
-            "delivery_mode": "sideways", "session": SESSION
-        }))
-        .await;
-    assert!(
-        bad.is_error.unwrap_or(false),
-        "an unknown delivery_mode is refused"
-    );
-    assert!(recorded_calls(&f, "Input.dispatchMouseEvent").is_empty());
-
-    let refused = BrowserClickTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target, "tab_id": tab, "ref": main_ref, "session": SESSION
-        }))
-        .await;
-    assert_eq!(
-        structured(&refused)["refusal"]["detail"]["alternative_delivery_mode"],
-        "foreground"
-    );
-
-    let foreground_args = json!({
-        "target_id": target, "tab_id": tab, "ref": main_ref,
-        "delivery_mode": "foreground", "session": SESSION
-    });
-    let foreground = BrowserClickTool::new(f.engine.clone())
-        .invoke(foreground_args.clone())
-        .await;
-    let s = structured(&foreground);
-    assert_eq!(s["status"], "ok", "{s}");
-    assert_eq!(s["route"], "trusted");
-    assert_eq!(s["delivery_mode"], "foreground");
-    let mouse = recorded_calls(&f, "Input.dispatchMouseEvent");
-    assert_eq!(mouse.len(), 2, "press and release: {mouse:?}");
-    let public = ActionExecutionRecord::from_legacy("browser_click", &foreground_args, s)
-        .expect("browser click action record")
-        .public_result()
-        .expect("public browser click result");
-    let public = serde_json::to_value(public).expect("serialize public result");
-    assert_eq!(public["delivery"]["mode"], "foreground", "{public}");
-
-    let pointer_args = json!({
-        "target_id": target, "tab_id": tab, "action": "hover", "x": 10, "y": 10,
-        "delivery_mode": "foreground", "session": SESSION
-    });
-    let pointer = BrowserPointerTool::new(f.engine.clone())
-        .invoke(pointer_args.clone())
-        .await;
-    let p = structured(&pointer);
-    assert_eq!(p["status"], "ok", "{p}");
-    assert_eq!(p["delivery_mode"], "foreground", "{p}");
-    let public = ActionExecutionRecord::from_legacy("browser_pointer", &pointer_args, p)
-        .expect("browser pointer action record")
-        .public_result()
-        .expect("public browser pointer result");
-    let public = serde_json::to_value(public).expect("serialize public result");
-    assert_eq!(public["delivery"]["mode"], "foreground", "{public}");
-}
-
-#[tokio::test]
-async fn synthetic_scroll_awaits_page_readback_without_changing_routes() {
-    let f = fixture().await;
-    let (target, tab) = bind(&f).await;
-    let snap = snapshot(&f, &target, &tab).await;
-    let main_ref = ref_of(&snap, "main", "main-btn");
-    let result = BrowserPointerTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target, "tab_id": tab, "ref": main_ref,
-            "action": "scroll", "input_route": "dom_event",
-            "delta_y": 240, "session": SESSION
-        }))
-        .await;
-    assert_eq!(structured(&result)["status"], "ok");
-    let calls = recorded_calls(&f, "Runtime.callFunctionOn");
-    let scroll_calls: Vec<_> = calls
-        .iter()
-        .filter(|call| {
-            call.1["functionDeclaration"]
-                .as_str()
-                .is_some_and(|s| s.contains("target.scrollBy"))
-        })
-        .collect();
-    assert_eq!(scroll_calls.len(), 1, "scroll must not be retried");
-    assert_eq!(scroll_calls[0].1["awaitPromise"], true);
-    assert!(recorded_calls(&f, "Input.dispatchMouseEvent").is_empty());
-    assert!(recorded_calls(&f, "Page.bringToFront").is_empty());
-    assert!(recorded_calls(&f, "Target.activateTarget").is_empty());
-}
-
-#[tokio::test]
-async fn trusted_click_refuses_when_standalone_background_posture_is_unavailable() {
-    let f = fixture_with_platform(|_| {}, true).await;
-    let (target, tab) = bind(&f).await;
-    let snap = snapshot(&f, &target, &tab).await;
-    let main_ref = ref_of(&snap, "main", "main-btn");
-
-    let trusted = BrowserClickTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target, "tab_id": tab, "ref": main_ref,
-            "input_route": "trusted", "session": SESSION
-        }))
-        .await;
-    assert_eq!(
-        structured(&trusted)["refusal"]["code"],
-        "browser_input_trust_unavailable"
-    );
-    assert_eq!(
-        structured(&trusted)["refusal"]["detail"]["alternative_route"],
-        "dom_event"
-    );
-    assert_eq!(
-        structured(&trusted)["refusal"]["detail"]["trusted_delivery_attempted"],
-        false
-    );
-    assert!(recorded_calls(&f, "Input.dispatchMouseEvent").is_empty());
-
-    let synthetic_args = json!({
-        "target_id": target, "tab_id": tab, "ref": main_ref,
-        "input_route": "dom_event", "session": SESSION
-    });
-    let synthetic = BrowserClickTool::new(f.engine.clone())
-        .invoke(synthetic_args)
-        .await;
-    assert!(synthetic.content.iter().any(|content| matches!(
-        content,
-        crate::protocol::Content::Text { text, .. }
-            if text.contains("confirmed a target-state change")
-    )));
-    let public = synthetic
-        .action_record
-        .as_ref()
-        .expect("typed browser click action record")
-        .public_result()
-        .expect("public browser click result");
-    let public = serde_json::to_value(public).expect("serialize public result");
-    assert_eq!(public["effect"], "confirmed", "{public}");
-    assert_eq!(public["route"], "dom", "{public}");
-    assert_eq!(public["delivery"]["mode"], "background", "{public}");
-    assert_eq!(public["evidence"][0]["kind"], "value_readback", "{public}");
-    assert!(public["escalation"].is_null(), "{public}");
-    assert!(public.get("status").is_none(), "{public}");
-    let dispatches = recorded_calls(&f, "Runtime.callFunctionOn");
-    let click_sequence = dispatches
-        .iter()
-        .filter_map(|(_, params)| params["functionDeclaration"].as_str())
-        .find(|declaration| declaration.contains("'pointerdown'"))
-        .expect("dom_event click dispatches a pointer sequence, not a bare click()");
-    // Apps that open rows from pointer/mouse down+up ignore a bare click(),
-    // so the synthetic route must replay the whole primary-button sequence
-    // at the element's center, in order.
-    let order = [
-        "'pointermove'",
-        "'pointerdown'",
-        "'mousedown'",
-        "'pointerup'",
-        "'mouseup'",
-        "'click'",
-    ];
-    let positions: Vec<usize> = order
-        .iter()
-        .map(|event| {
-            click_sequence
-                .find(event)
-                .unwrap_or_else(|| panic!("missing {event}"))
-        })
-        .collect();
-    assert!(
-        positions.windows(2).all(|w| w[0] < w[1]),
-        "{click_sequence}"
-    );
-    assert!(click_sequence.contains("clientX: x"), "{click_sequence}");
-    assert!(!click_sequence.contains("this.click()"), "{click_sequence}");
-    assert!(recorded_calls(&f, "Input.dispatchMouseEvent").is_empty());
-    assert!(recorded_calls(&f, "Page.bringToFront").is_empty());
-    assert!(recorded_calls(&f, "Target.activateTarget").is_empty());
-}
-
-#[tokio::test]
-async fn dom_event_click_remains_unverifiable_when_only_focus_changes() {
-    let f = fixture_with(|state| state.dom_click_changes_readback = false).await;
-    assert!(!f.state.lock().unwrap().dom_click_focused);
-    let (target, tab) = bind(&f).await;
-    let snap = snapshot(&f, &target, &tab).await;
-    let main_ref = ref_of(&snap, "main", "main-btn");
-
-    let result = BrowserClickTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target,
-            "tab_id": tab,
-            "ref": main_ref,
-            "input_route": "dom_event",
-            "session": SESSION,
-        }))
-        .await;
-
-    assert!(result.content.iter().any(|content| matches!(
-        content,
-        Content::Text { text, .. }
-            if text.contains("target state remained unchanged; application effect is unverifiable")
-    )));
-    let public = result
-        .action_record
-        .as_ref()
-        .expect("typed browser click action record")
-        .public_result()
-        .expect("public browser click result");
-    let public = serde_json::to_value(public).expect("serialize public result");
-    assert!(f.state.lock().unwrap().dom_click_focused);
-    assert_eq!(public["effect"], "unverifiable", "{public}");
-    assert_eq!(public["evidence"][0]["kind"], "value_readback", "{public}");
-    assert_eq!(public["escalation"]["target"], "page", "{public}");
-    assert_eq!(
-        public["escalation"]["reason"], "effect_unconfirmed",
-        "{public}"
-    );
-}
-
-#[tokio::test]
-async fn dom_event_click_remains_unverifiable_when_semantic_readback_is_unavailable() {
-    let f = fixture_with(|state| state.dom_click_readback_available = false).await;
-    let (target, tab) = bind(&f).await;
-    let snap = snapshot(&f, &target, &tab).await;
-    let main_ref = ref_of(&snap, "main", "main-btn");
-
-    let result = BrowserClickTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target,
-            "tab_id": tab,
-            "ref": main_ref,
-            "input_route": "dom_event",
-            "session": SESSION,
-        }))
-        .await;
-
-    assert!(result.content.iter().any(|content| matches!(
-        content,
-        Content::Text { text, .. }
-            if text.contains("semantic target readback was unavailable")
-    )));
-    let public = result
-        .action_record
-        .as_ref()
-        .expect("typed browser click action record")
-        .public_result()
-        .expect("public browser click result");
-    let public = serde_json::to_value(public).expect("serialize public result");
-    assert_eq!(public["effect"], "unverifiable", "{public}");
-    assert!(public["evidence"].is_null(), "{public}");
-    assert_eq!(
-        public["escalation"]["reason"], "effect_unconfirmed",
-        "{public}"
-    );
-}
-
-#[tokio::test]
-async fn dom_event_click_bounds_stalled_readbacks() {
-    for reads in [0, 1, 2] {
-        let f = fixture_with(|state| {
-            state.dom_click_stall_after = Some(reads);
-            state.dom_click_changes_readback = false;
-        })
-        .await;
-        let (target, tab) = bind(&f).await;
-        let snap = snapshot(&f, &target, &tab).await;
-        let main_ref = ref_of(&snap, "main", "main-btn");
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            BrowserClickTool::new(f.engine.clone()).invoke(json!({
-                "target_id": target,
-                "tab_id": tab,
-                "ref": main_ref,
-                "input_route": "dom_event",
-                "session": SESSION,
-            })),
-        )
-        .await
-        .expect("click must not wait for CALL_TIMEOUT");
-        assert!(result.content.iter().any(|content| matches!(
-            content,
-            Content::Text { text, .. }
-                if text.contains("semantic target readback was unavailable")
-        )));
-        let public = result.action_record.unwrap().public_result().unwrap();
-        let public = serde_json::to_value(public).unwrap();
-        assert_eq!(public["effect"], "unverifiable");
-        assert!(public["evidence"].is_null());
-        assert_eq!(public["escalation"]["reason"], "effect_unconfirmed");
-    }
-}
-
-#[tokio::test]
-async fn dom_event_click_keeps_readback_when_reads_are_slow() {
-    // Each read answers in 150 ms, so the third post-click read starts with
-    // only ~50 ms of the 400 ms window left. It must still be waited for:
-    // a slow page whose state did not change is "unchanged", not
-    // "readback unavailable".
-    let f = fixture_with(|state| {
-        state.dom_click_changes_readback = false;
-        state.dom_click_readback_delay = Some(std::time::Duration::from_millis(150));
-    })
-    .await;
-    let (target, tab) = bind(&f).await;
-    let snap = snapshot(&f, &target, &tab).await;
-    let main_ref = ref_of(&snap, "main", "main-btn");
-    let result = BrowserClickTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target,
-            "tab_id": tab,
-            "ref": main_ref,
-            "input_route": "dom_event",
-            "session": SESSION,
-        }))
-        .await;
-    assert!(result.content.iter().any(|content| matches!(
-        content,
-        Content::Text { text, .. }
-            if text.contains("target state remained unchanged; application effect is unverifiable")
-    )));
-    let public = result.action_record.unwrap().public_result().unwrap();
-    let public = serde_json::to_value(public).unwrap();
-    assert_eq!(public["effect"], "unverifiable", "{public}");
-    assert_eq!(public["evidence"][0]["kind"], "value_readback", "{public}");
-}
-
-#[tokio::test]
-async fn dom_event_click_is_unverifiable_when_readback_disappears() {
-    let f = fixture_with(|state| {
-        state.dom_click_changes_readback = false;
-        state.dom_click_reads_before_failure = Some(2);
-    })
-    .await;
-    let (target, tab) = bind(&f).await;
-    let snap = snapshot(&f, &target, &tab).await;
-    let main_ref = ref_of(&snap, "main", "main-btn");
-    let result = BrowserClickTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target,
-            "tab_id": tab,
-            "ref": main_ref,
-            "input_route": "dom_event",
-            "session": SESSION,
-        }))
-        .await;
-    let public = result.action_record.unwrap().public_result().unwrap();
-    let public = serde_json::to_value(public).unwrap();
-    assert_eq!(public["effect"], "unverifiable", "{public}");
-    assert!(public["evidence"].is_null(), "{public}");
-    assert_eq!(
-        f.state.lock().unwrap().dom_click_reads_before_failure,
-        Some(0)
-    );
-}
-
-#[tokio::test]
-async fn main_frame_navigation_invalidates_refs_via_loader_identity() {
-    let f = fixture().await;
-    let (target, tab) = bind(&f).await;
-    let snap = snapshot(&f, &target, &tab).await;
-    let main_ref = ref_of(&snap, "main", "main-btn");
-
-    f.state.lock().unwrap().main_loader = "L_MAIN_2".into();
-
-    let click = BrowserClickTool::new(f.engine.clone());
-    let result = click
-        .invoke(json!({
-            "target_id": target, "tab_id": tab, "ref": main_ref, "session": SESSION
-        }))
-        .await;
-    assert_eq!(
-        structured(&result)["refusal"]["code"],
-        "browser_ref_stale",
-        "loader change means a new document"
-    );
-    assert!(
-        recorded_calls(&f, "Input.dispatchMouseEvent").is_empty(),
-        "no input may reach a document that cannot be re-proven"
-    );
-
-    // The whole snapshot namespace was invalidated, so a retry refuses
-    // at resolution already.
-    let retry = click
-        .invoke(json!({
-            "target_id": target, "tab_id": tab, "ref": main_ref, "session": SESSION
-        }))
-        .await;
-    assert_eq!(structured(&retry)["refusal"]["code"], "browser_ref_stale");
-}
-
-#[tokio::test]
-async fn same_process_iframe_navigation_invalidates_its_refs() {
-    let f = fixture().await;
-    let (target, tab) = bind(&f).await;
-    let snap = snapshot(&f, &target, &tab).await;
-    let iframe_ref = ref_of(&snap, "iframe", "inner-btn");
-
-    f.state.lock().unwrap().iframe_loader = "L_IFRAME_2".into();
-
-    let result = BrowserClickTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target, "tab_id": tab, "ref": iframe_ref, "session": SESSION
-        }))
-        .await;
-    assert_eq!(structured(&result)["refusal"]["code"], "browser_ref_stale");
-    assert!(recorded_calls(&f, "Input.dispatchMouseEvent").is_empty());
-}
-
-#[tokio::test]
-async fn oopif_navigation_invalidates_its_refs() {
-    let f = fixture().await;
-    let (target, tab) = bind(&f).await;
-    let snap = snapshot(&f, &target, &tab).await;
-    let oopif_ref = ref_of(&snap, "oopif", "ad-input");
-
-    f.state.lock().unwrap().oopif_loader = "L_OOPIF_2".into();
-
-    let result = BrowserClickTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target, "tab_id": tab, "ref": oopif_ref, "session": SESSION
-        }))
-        .await;
-    assert_eq!(structured(&result)["refusal"]["code"], "browser_ref_stale");
-    assert!(recorded_calls(&f, "Input.dispatchMouseEvent").is_empty());
-}
-
-#[tokio::test]
-async fn removed_oopif_frame_is_stale_not_guessed() {
-    let f = fixture().await;
-    let (target, tab) = bind(&f).await;
-    let snap = snapshot(&f, &target, &tab).await;
-    let oopif_ref = ref_of(&snap, "oopif", "ad-input");
-
-    f.state.lock().unwrap().oopif_present = false;
-
-    let result = BrowserClickTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target, "tab_id": tab, "ref": oopif_ref, "session": SESSION
-        }))
-        .await;
-    assert_eq!(structured(&result)["refusal"]["code"], "browser_ref_stale");
-    assert!(recorded_calls(&f, "Input.dispatchMouseEvent").is_empty());
-}
-
-#[tokio::test]
-async fn oopif_capability_regression_refuses_rather_than_reroutes() {
-    let f = fixture().await;
-    let (target, tab) = bind(&f).await;
-    let snap = snapshot(&f, &target, &tab).await;
-    let oopif_ref = ref_of(&snap, "oopif", "ad-input");
-
-    f.state.lock().unwrap().oopif_supported = false;
-
-    let result = BrowserClickTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target, "tab_id": tab, "ref": oopif_ref, "session": SESSION
-        }))
-        .await;
-    assert_eq!(
-        structured(&result)["refusal"]["code"],
-        "browser_route_unavailable",
-        "a lost capability is a refusal, never a fallback to the wrong session"
-    );
-    assert!(recorded_calls(&f, "Input.dispatchMouseEvent").is_empty());
-}
-
-// ── Typing routes ────────────────────────────────────────────────────────────
-
-#[tokio::test]
-async fn typing_into_composed_shadow_input_uses_the_tab_session() {
-    let f = fixture().await;
-    let (target, tab) = bind(&f).await;
-    let snap = snapshot(&f, &target, &tab).await;
-    let shadow_ref = ref_of(&snap, "main", "Shadow Input");
-
-    let result = BrowserTypeTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target, "tab_id": tab, "ref": shadow_ref,
-            "text": "hi", "session": SESSION
-        }))
-        .await;
-    let s = structured(&result);
-    assert_eq!(s["status"], "ok", "{s}");
-    assert_eq!(s["frame"], "main");
-
-    let inserts = recorded_calls(&f, "Input.insertText");
-    assert_eq!(inserts.len(), 1);
-    assert!(inserts[0].0.as_deref().unwrap().starts_with("tab-sess-"));
-    assert_eq!(inserts[0].1["text"], "hi");
-    assert!(
-        !recorded_calls(&f, "Runtime.callFunctionOn").is_empty(),
-        "editability must be checked on the node itself"
-    );
-    assert!(recorded_calls(&f, "Page.bringToFront").is_empty());
-    assert!(recorded_calls(&f, "Target.activateTarget").is_empty());
-}
-
-#[tokio::test]
-async fn typing_into_an_oopif_input_routes_to_the_child_session() {
-    let f = fixture().await;
-    let (target, tab) = bind(&f).await;
-    let snap = snapshot(&f, &target, &tab).await;
-    let oopif_ref = ref_of(&snap, "oopif", "ad-input");
-
-    let result = BrowserTypeTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target, "tab_id": tab, "ref": oopif_ref,
-            "text": "q", "session": SESSION
-        }))
-        .await;
-    let s = structured(&result);
-    assert_eq!(s["status"], "ok", "{s}");
-    assert_eq!(s["frame"], "oopif");
-
-    let inserts = recorded_calls(&f, "Input.insertText");
-    assert_eq!(inserts.len(), 1);
-    assert!(
-        inserts[0].0.as_deref().unwrap().starts_with("oopif-sess-"),
-        "typing must land in the contained child session: {inserts:?}"
-    );
-    let focuses = recorded_calls(&f, "DOM.focus");
-    assert!(focuses
-        .iter()
-        .all(|(sess, _)| sess.as_deref().unwrap().starts_with("oopif-sess-")));
-}
-
-#[tokio::test]
-async fn partial_keystrokes_report_exact_delivered_prefix() {
-    let f = fixture_with(|state| state.fail_key_down_after = Some(2)).await;
-    let (target, tab) = bind(&f).await;
-    let snap = snapshot(&f, &target, &tab).await;
-    let shadow_ref = ref_of(&snap, "main", "Shadow Input");
-
-    let result = BrowserTypeTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target,
-            "tab_id": tab,
-            "ref": shadow_ref,
-            "text": "four",
-            "mode": "keystrokes",
-            "session": SESSION
-        }))
-        .await;
-    let refusal = &structured(&result)["refusal"];
-    assert_eq!(refusal["code"], "browser_input_incomplete");
-    assert_eq!(refusal["detail"]["requested_chars"], 4);
-    assert_eq!(refusal["detail"]["delivered_chars"], 2);
-    assert_eq!(refusal["detail"]["retryable"], false);
-}
-
-#[tokio::test]
-async fn keystrokes_use_char_events_for_text_delivery() {
-    let f = fixture().await;
-    let (target, tab) = bind(&f).await;
-    let snap = snapshot(&f, &target, &tab).await;
-    let shadow_ref = ref_of(&snap, "main", "Shadow Input");
-
-    let result = BrowserTypeTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target,
-            "tab_id": tab,
-            "ref": shadow_ref,
-            "text": "a\n",
-            "mode": "keystrokes",
-            "session": SESSION
-        }))
-        .await;
-    assert_eq!(structured(&result)["status"], "ok");
-
-    let events = recorded_calls(&f, "Input.dispatchKeyEvent");
-    assert_eq!(events.len(), 6);
-    let params: Vec<&Value> = events.iter().map(|(_, params)| params).collect();
-    assert_eq!(params[0]["type"], "keyDown");
-    assert!(params[0].get("text").is_none());
-    assert_eq!(params[1]["type"], "char");
-    assert_eq!(params[1]["text"], "a");
-    assert_eq!(params[1]["unmodifiedText"], "a");
-    assert_eq!(params[2]["type"], "keyUp");
-    assert!(params[2].get("text").is_none());
-    assert_eq!(params[3]["type"], "keyDown");
-    assert_eq!(params[3]["key"], "Enter");
-    assert_eq!(params[4]["type"], "char");
-    assert_eq!(params[4]["key"], "Enter");
-    assert_eq!(params[4]["text"], "\r");
-    assert_eq!(params[4]["unmodifiedText"], "\r");
-    assert_eq!(params[5]["type"], "keyUp");
-    let focus_emulation = recorded_calls(&f, "Emulation.setFocusEmulationEnabled");
-    assert_eq!(focus_emulation.len(), 2);
-    assert_eq!(focus_emulation[0].1["enabled"], true);
-    assert_eq!(focus_emulation[1].1["enabled"], false);
-    let readiness_checks = recorded_calls(&f, "Runtime.callFunctionOn");
-    assert!(readiness_checks.iter().any(|(_, params)| {
-        params["functionDeclaration"]
-            .as_str()
-            .is_some_and(|declaration| {
-                declaration.contains("document.hasFocus()")
-                    && declaration.contains("active === this")
-            })
-    }));
-    assert!(recorded_calls(&f, "Page.bringToFront").is_empty());
-    assert!(recorded_calls(&f, "Target.activateTarget").is_empty());
-}
-
-async fn select_with(f: &Fixture, frame: &str, element: &str, matcher: Value) -> Value {
-    let (target, tab) = bind(f).await;
-    let snap = snapshot(f, &target, &tab).await;
-    let mut args = json!({
-        "target_id": target,
-        "tab_id": tab,
-        "ref": ref_of(&snap, frame, element),
-        "session": SESSION
-    });
-    args.as_object_mut()
-        .unwrap()
-        .extend(matcher.as_object().unwrap().clone());
-    let result = BrowserSelectTool::new(f.engine.clone()).invoke(args).await;
-    result
-        .structured_content
-        .clone()
-        .unwrap_or_else(|| json!({ "error": result.is_error }))
-}
-
-fn select_scripts(f: &Fixture) -> Vec<(Option<String>, Value)> {
-    recorded_calls(f, "Runtime.callFunctionOn")
-        .into_iter()
-        .filter(|(_, params)| {
-            params["functionDeclaration"]
-                .as_str()
-                .is_some_and(|declaration| declaration.contains("HTMLSelectElement"))
-        })
-        .collect()
-}
-
-#[tokio::test]
-async fn select_passes_the_matcher_as_cdp_arguments_and_reports_the_readback() {
-    for (field, wanted) in [("label", "Q3 report"), ("value", "q3-report")] {
-        let f = fixture_with(|st| {
-            st.select_outcome =
-                json!({ "changed": true, "value": "q3-report", "label": "Q3 report" });
-        })
-        .await;
-        let s = select_with(&f, "main", "Shadow Input", json!({ field: wanted })).await;
-        assert_eq!(s["status"], "ok", "{s}");
-        assert_eq!(s["changed"], true);
-        assert_eq!(s["value"], "q3-report");
-        assert_eq!(s["label"], "Q3 report");
-        assert_eq!(s["frame"], "main");
-
-        let scripts = select_scripts(&f);
-        assert_eq!(scripts.len(), 1);
-        let (session, params) = &scripts[0];
-        assert!(session.as_deref().unwrap().starts_with("tab-sess-"));
-        assert_eq!(params["objectId"], "obj-20");
-        assert_eq!(params["returnByValue"], true);
-        assert_eq!(
-            params["arguments"],
-            json!([{ "value": field }, { "value": wanted }])
-        );
-        assert!(!params["functionDeclaration"]
-            .as_str()
-            .unwrap()
-            .contains(wanted));
-        assert!(recorded_calls(&f, "Runtime.evaluate")
-            .iter()
-            .all(|(_, params)| params["expression"] == "document.visibilityState === 'visible'"));
-    }
-}
-
-#[tokio::test]
-async fn select_requires_exactly_one_of_label_or_value_before_touching_the_page() {
-    for matcher in [json!({}), json!({ "label": "Beta", "value": "b" })] {
-        let f = fixture().await;
-        let s = select_with(&f, "main", "Shadow Input", matcher).await;
-        assert_eq!(s, json!({ "error": true }));
-        assert!(select_scripts(&f).is_empty());
-    }
-}
-
-#[tokio::test]
-async fn select_reports_live_refusals_and_script_failures_as_refused() {
-    for (outcome, message) in [
-        (
-            json!({ "refused": "the ref is not a native HTML select element" }),
-            "the ref is not a native HTML select element",
-        ),
-        (
-            json!({ "refused": "2 options match the requested label; exactly one must" }),
-            "2 options match the requested label; exactly one must",
-        ),
-        (
-            json!({ "refused": "the matching option is disabled" }),
-            "the matching option is disabled",
-        ),
-        (
-            Value::Null,
-            "the select script failed before reporting a selection",
-        ),
-    ] {
-        let f = fixture_with(|st| st.select_outcome = outcome).await;
-        let s = select_with(&f, "main", "Shadow Input", json!({ "label": "Beta" })).await;
-        assert_eq!(s["status"], "refused", "{s}");
-        assert_eq!(s["refusal"]["code"], "browser_action_unavailable");
-        assert_eq!(s["refusal"]["message"], message);
-    }
-}
-
-#[tokio::test]
-async fn select_of_the_current_option_reports_no_change() {
-    let f = fixture_with(|st| {
-        st.select_outcome = json!({ "changed": false, "value": "a", "label": "Alpha" });
-    })
-    .await;
-    let s = select_with(&f, "main", "Shadow Input", json!({ "value": "a" })).await;
-    assert_eq!(s["status"], "ok", "{s}");
-    assert_eq!(s["changed"], false);
-    assert_eq!(s["label"], "Alpha");
-}
-
-#[tokio::test]
-async fn select_in_an_oopif_routes_to_the_child_session() {
-    let f = fixture_with(|st| {
-        st.select_outcome = json!({ "changed": true, "value": "b", "label": "Beta" });
-    })
-    .await;
-    let s = select_with(&f, "oopif", "ad-input", json!({ "label": "Beta" })).await;
-    assert_eq!(s["status"], "ok", "{s}");
-    assert_eq!(s["frame"], "oopif");
-    let scripts = select_scripts(&f);
-    assert_eq!(scripts.len(), 1);
-    assert!(scripts[0].0.as_deref().unwrap().starts_with("oopif-sess-"));
-}
-
-// ---- window-less page targets (trycua/cua#3540) ------------------------------------------
-//
-// Chromium exposes page targets that live in no browser window — an extension
-// side panel, an offscreen document — and answers `Browser.getWindowForTarget`
-// for them with `-32000 Browser window not found`. Such a target can never be
-// the tab of the requested native window, so candidate enumeration skips it;
-// every other error keeps failing the whole proof.
 
 fn side_panel_target() -> Value {
     json!({
@@ -4006,474 +2468,337 @@ async fn method_unsupported_keeps_the_electron_none_path() {
     assert_eq!(tabs[0]["url"], "https://fixture.test/");
 }
 
-#[tokio::test]
-async fn dom_event_click_returns_when_its_handler_opens_a_dialog() {
-    let f = fixture_with(|state| state.click_opens_dialog = true).await;
-    let (target, tab) = bind(&f).await;
-    let snap = snapshot(&f, &target, &tab).await;
-    let button = ref_of(&snap, "main", "main-btn");
+fn same_bounds_peer_fixture(st: &mut FixtureState, peer_title: &str) {
+    st.sibling_tabs = vec![
+        json!({"targetId":"PEER_SELECTED", "type":"page", "title":"Other page", "url":"https://peer.test/", "windowId":22}),
+        json!({"targetId":"PEER_BACKGROUND", "type":"page", "title":"Fixture", "url":"https://background.test/", "windowId":22}),
+    ];
+    let native = |window_id, title: &str| NativeWindowInfo {
+        pid: 1,
+        window_id,
+        title: title.into(),
+        bounds: Rect::new(0.0, 0.0, 800.0, 600.0),
+        geometry_exact: true,
+        ownership: NativeOwnershipProof {
+            method: NativeOwnershipMethod::WindowServerOwner,
+            owner_pid: 1,
+            detail: None,
+        },
+        title_shape: NativeTitleShape::Full,
+    };
+    st.native_peers = Some(vec![native(7, "Fixture - Chrome"), native(8, peer_title)]);
+}
 
-    let started = std::time::Instant::now();
-    let clicked = BrowserClickTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target, "tab_id": tab, "ref": button,
-            "input_route": "dom_event", "session": SESSION
-        }))
-        .await;
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(5),
-        "the click must not wait out the CDP call timeout: {:?}",
-        started.elapsed()
-    );
-    let s = structured(&clicked);
+#[tokio::test]
+async fn same_bounds_peer_background_tab_does_not_prevent_binding() {
+    let f = fixture_with(|st| same_bounds_peer_fixture(st, "Other page - Chrome")).await;
+    let s = bind_result(&f).await;
     assert_eq!(s["status"], "ok", "{s}");
-    assert_eq!(s["effect"], "unverifiable", "{s}");
-    assert_eq!(s["route"], "dom_event", "{s}");
-    assert_eq!(s["dialog"]["present"], true, "{s}");
-    assert_eq!(s["dialog"]["kind"], "confirm", "{s}");
-    let dialog_id = s["dialog"]["dialog_id"]
-        .as_str()
-        .expect("dialog id")
-        .to_owned();
-    assert!(dialog_id.starts_with("dialog-"), "{s}");
-    assert!(clicked.content.iter().any(|content| matches!(
-        content,
-        crate::protocol::Content::Text { text, .. } if text.contains("browser_dialog")
-    )));
-
-    // Page events were enabled on the tab session before the click went out.
-    {
-        let state = f.state.lock().unwrap();
-        let enable_at = state
-            .calls
-            .iter()
-            .position(|(_, m, _)| m == "Page.enable")
-            .expect("Page.enable recorded");
-        let click_at = state
-            .calls
-            .iter()
-            .position(|(_, m, p)| {
-                m == "Runtime.callFunctionOn"
-                    && p["functionDeclaration"]
-                        .as_str()
-                        .is_some_and(|d| d.contains("const el = this;"))
-            })
-            .expect("click recorded");
-        assert!(enable_at < click_at, "Page.enable must precede the click");
-    }
-
-    // The dialog is reachable without a second Page.enable, and resolvable.
-    let inspected = BrowserDialogTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target, "tab_id": tab, "action": "inspect", "session": SESSION
-        }))
-        .await;
-    let i = structured(&inspected);
-    assert_eq!(i["present"], true, "{i}");
-    assert_eq!(i["dialog_id"], dialog_id, "{i}");
-    assert_eq!(recorded_calls(&f, "Page.enable").len(), 1);
-
-    let accepted = BrowserDialogTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target, "tab_id": tab, "action": "accept",
-            "dialog_id": dialog_id, "session": SESSION, "delivery_mode": "foreground"
-        }))
-        .await;
-    let a = structured(&accepted);
-    assert_eq!(a["status"], "ok", "{a}");
-    assert_eq!(a["action"], "accept", "{a}");
-    let handled = recorded_calls(&f, "Page.handleJavaScriptDialog");
-    assert_eq!(handled.len(), 1);
-    assert_eq!(handled[0].1["accept"], true);
-}
-
-#[tokio::test]
-async fn dom_event_click_without_a_dialog_reports_none() {
-    let f = fixture().await;
-    let (target, tab) = bind(&f).await;
-    let snap = snapshot(&f, &target, &tab).await;
-    let button = ref_of(&snap, "main", "main-btn");
-
-    let clicked = BrowserClickTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target, "tab_id": tab, "ref": button,
-            "input_route": "dom_event", "session": SESSION
-        }))
-        .await;
-    assert_ne!(clicked.is_error, Some(true));
-    assert!(clicked.action_record.is_some());
-    assert!(recorded_calls(&f, "Page.handleJavaScriptDialog").is_empty());
-}
-
-#[tokio::test]
-async fn dom_event_click_refuses_while_a_dialog_is_already_open() {
-    let f = fixture_with(|state| state.click_opens_dialog = true).await;
-    let (target, tab) = bind(&f).await;
-    let snap = snapshot(&f, &target, &tab).await;
-    let button = ref_of(&snap, "main", "main-btn");
-    let args = json!({
-        "target_id": target, "tab_id": tab, "ref": button,
-        "input_route": "dom_event", "session": SESSION
-    });
-    let first = BrowserClickTool::new(f.engine.clone())
-        .invoke(args.clone())
-        .await;
-    assert_eq!(structured(&first)["dialog"]["present"], true);
-    let frame_trees_before = recorded_calls(&f, "Page.getFrameTree").len();
-
-    let second = BrowserClickTool::new(f.engine.clone()).invoke(args).await;
-    assert_eq!(
-        recorded_calls(&f, "Page.getFrameTree").len(),
-        frame_trees_before,
-        "a blocked renderer must not be asked for its frame tree"
-    );
-    let s = structured(&second);
-    assert_eq!(s["refusal"]["code"], "browser_action_unavailable", "{s}");
-    assert_eq!(s["refusal"]["detail"]["dialog"]["present"], true, "{s}");
-    let clicks = recorded_calls(&f, "Runtime.callFunctionOn")
-        .into_iter()
-        .filter(|(_, p)| {
-            p["functionDeclaration"]
+    assert_eq!(s["binding_quality"], "exact");
+    assert_eq!(s["tabs"].as_array().unwrap().len(), 1, "{s}");
+    assert_eq!(s["tabs"][0]["url"], "https://fixture.test/");
+    let calls = &f.state.lock().unwrap().calls;
+    assert!(!calls
+        .iter()
+        .any(|(_, method, _)| method == "Target.activateTarget" || method == "Page.bringToFront"));
+    assert!(!calls
+        .iter()
+        .any(|(_, method, params)| method == "Target.attachToTarget"
+            && params["targetId"]
                 .as_str()
-                .is_some_and(|d| d.contains("const el = this;"))
-        })
-        .count();
+                .is_some_and(|id| id.starts_with("PEER_"))));
+}
+
+#[tokio::test]
+async fn same_bounds_peer_duplicate_selected_title_still_refuses() {
+    let f = fixture_with(|st| same_bounds_peer_fixture(st, "Fixture - Chrome")).await;
+    let s = bind_result(&f).await;
+    assert_eq!(s["refusal"]["code"], "browser_binding_ambiguous", "{s}");
+    // The refusal names the cause so the caller can fix it (trycua/cua#8714).
     assert_eq!(
-        clicks, 1,
-        "no second click may be sent into a blocked frame"
+        s["refusal"]["detail"]["cause"], "windows_share_frame",
+        "{s}"
     );
-
-    // The trusted coordinate route is refused the same way.
-    let trusted = BrowserClickTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target, "tab_id": tab, "session": SESSION, "x": 10, "y": 20
-        }))
-        .await;
-    let t = structured(&trusted);
-    assert_eq!(t["refusal"]["code"], "browser_action_unavailable", "{t}");
-    assert!(recorded_calls(&f, "Input.dispatchMouseEvent").is_empty());
+    assert!(!f
+        .state
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .any(|(_, method, _)| method == "Target.attachToTarget"));
 }
 
 #[tokio::test]
-async fn a_dialog_chromium_no_longer_shows_stops_locking_the_tab() {
-    let f = fixture_with(|state| state.click_opens_dialog = true).await;
-    let (target, tab) = bind(&f).await;
-    let snap = snapshot(&f, &target, &tab).await;
-    let button = ref_of(&snap, "main", "main-btn");
-    let first = BrowserClickTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target, "tab_id": tab, "ref": button,
-            "input_route": "dom_event", "session": SESSION
-        }))
-        .await;
-    let dialog_id = structured(&first)["dialog"]["dialog_id"]
-        .as_str()
-        .expect("dialog id")
-        .to_owned();
-    {
-        // The renderer drops the dialog and Chromium never says it closed.
-        let mut state = f.state.lock().unwrap();
-        state.click_opens_dialog = false;
-        state.dialog_vanished = true;
-    }
-
-    let dismissed = BrowserDialogTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target, "tab_id": tab, "action": "dismiss",
-            "dialog_id": dialog_id, "session": SESSION, "delivery_mode": "foreground"
-        }))
-        .await;
-    let d = structured(&dismissed);
-    assert_eq!(d["refusal"]["code"], "browser_action_unavailable", "{d}");
-    assert_eq!(d["refusal"]["detail"]["dialog"]["present"], false, "{d}");
-
-    let inspected = BrowserDialogTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target, "tab_id": tab, "action": "inspect", "session": SESSION
-        }))
-        .await;
-    assert_eq!(structured(&inspected)["present"], false);
-
-    let clicked = BrowserClickTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target, "tab_id": tab, "session": SESSION, "x": 10, "y": 20
-        }))
-        .await;
-    assert_ne!(clicked.is_error, Some(true), "{:?}", structured(&clicked));
-    assert!(!recorded_calls(&f, "Input.dispatchMouseEvent").is_empty());
-}
-
-#[tokio::test]
-async fn trusted_coordinate_click_returns_when_its_handler_opens_a_dialog() {
-    for opener in ["mouseReleased", "mousePressed"] {
-        trusted_click_returns_when_a_dialog_opens_on(opener).await;
-    }
-}
-
-async fn trusted_click_returns_when_a_dialog_opens_on(opener: &'static str) {
-    let f = fixture_with(|state| state.trusted_click_opens_dialog = Some(opener)).await;
-    let (target, tab) = bind(&f).await;
-
-    let started = std::time::Instant::now();
-    let clicked = BrowserClickTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target, "tab_id": tab, "session": SESSION, "x": 10, "y": 20,
-            "delivery_mode": "foreground"
-        }))
-        .await;
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(5),
-        "the click must not wait out the CDP call timeout ({opener}): {:?}",
-        started.elapsed()
-    );
-    let s = structured(&clicked);
-    assert_eq!(s["status"], "ok", "{s}");
-    assert_eq!(s["route"], "trusted", "{s}");
-    assert_eq!(s["dialog"]["present"], true, "{s}");
-    assert_eq!(s["dialog"]["kind"], "confirm", "{s}");
-    let dialog_id = s["dialog"]["dialog_id"]
-        .as_str()
-        .expect("dialog id")
-        .to_owned();
-    let mouse: Vec<_> = recorded_calls(&f, "Input.dispatchMouseEvent")
-        .into_iter()
-        .map(|(_, p)| p["type"].clone())
-        .collect();
-    assert_eq!(
-        mouse,
-        [json!("mousePressed"), json!("mouseReleased")],
-        "the press must always be released ({opener})"
-    );
-    let focus_emulation = recorded_calls(&f, "Emulation.setFocusEmulationEnabled");
-    assert_eq!(
-        focus_emulation.last().map(|(_, p)| p["enabled"].clone()),
-        Some(json!(false)),
-        "focus emulation must still be switched off: {focus_emulation:?}"
-    );
-
-    let accepted = BrowserDialogTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target, "tab_id": tab, "action": "accept",
-            "dialog_id": dialog_id, "session": SESSION, "delivery_mode": "foreground"
-        }))
-        .await;
-    assert_eq!(structured(&accepted)["status"], "ok");
-}
-
-/// Opens a confirm with a dom_event click, then has the next attach detach
-/// the session that saw it open.
-async fn click_then_detach_dialog_session(f: &Fixture, page_blocked: bool) -> (String, String) {
-    let (target, tab) = bind(f).await;
-    let snap = snapshot(f, &target, &tab).await;
-    let button = ref_of(&snap, "main", "main-btn");
-    let first = BrowserClickTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target, "tab_id": tab, "ref": button,
-            "input_route": "dom_event", "session": SESSION
-        }))
-        .await;
-    assert_eq!(structured(&first)["dialog"]["present"], true);
-    let mut state = f.state.lock().unwrap();
-    state.click_opens_dialog = false;
-    state.detach_dialog_session = true;
-    state.dialog_blocks_page = page_blocked;
-    (target, tab)
-}
-
-#[tokio::test]
-async fn a_dialog_whose_session_detached_refuses_clicks_without_waiting() {
-    let f = fixture_with(|state| state.click_opens_dialog = true).await;
-    let (target, tab) = click_then_detach_dialog_session(&f, true).await;
-
-    let started = std::time::Instant::now();
-    let clicked = BrowserClickTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target, "tab_id": tab, "session": SESSION, "x": 10, "y": 20
-        }))
-        .await;
-    let c = structured(&clicked);
-    assert_eq!(c["refusal"]["code"], "browser_action_unavailable", "{c}");
-    assert_eq!(c["refusal"]["detail"]["dialog"]["present"], true, "{c}");
-    assert_eq!(c["refusal"]["detail"]["dialog"]["resolvable"], false, "{c}");
-    // Only the bounded dialog subscription waits; the 20 s call timeout never runs.
-    assert!(started.elapsed() < std::time::Duration::from_secs(10));
-    assert!(recorded_calls(&f, "Input.dispatchMouseEvent").is_empty());
-
-    let inspected = BrowserDialogTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target, "tab_id": tab, "action": "inspect", "session": SESSION
-        }))
-        .await;
-    let i = structured(&inspected);
-    assert_eq!(i["present"], true, "{i}");
-    assert_eq!(i["resolvable"], false, "{i}");
-    let dismissed = BrowserDialogTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target, "tab_id": tab, "action": "dismiss",
-            "dialog_id": i["dialog_id"], "session": SESSION, "delivery_mode": "foreground"
-        }))
-        .await;
-    let d = structured(&dismissed);
-    assert_eq!(d["refusal"]["code"], "browser_action_unavailable", "{d}");
-    assert_eq!(d["refusal"]["detail"]["dialog"]["resolvable"], false, "{d}");
-    assert!(recorded_calls(&f, "Page.handleJavaScriptDialog").is_empty());
-}
-
-#[tokio::test]
-async fn a_detached_dialog_that_closed_unseen_stops_blocking_clicks() {
-    let f = fixture_with(|state| state.click_opens_dialog = true).await;
-    let (target, tab) = click_then_detach_dialog_session(&f, false).await;
-
-    // The new session's Page.enable answers, so the renderer is no longer blocked.
-    let clicked = BrowserClickTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target, "tab_id": tab, "session": SESSION, "x": 10, "y": 20
-        }))
-        .await;
-    assert_ne!(clicked.is_error, Some(true), "{:?}", structured(&clicked));
-    assert!(!recorded_calls(&f, "Input.dispatchMouseEvent").is_empty());
-}
-
-fn public_click_result(result: &ToolResult) -> Value {
-    let public = result
-        .action_record
-        .as_ref()
-        .expect("typed browser click action record")
-        .public_result()
-        .expect("public browser click result");
-    serde_json::to_value(public).expect("serialize public result")
-}
-
-#[tokio::test]
-async fn trusted_ref_click_confirms_a_target_state_change() {
-    let f = fixture_with(|state| state.trusted_click_changes_readback = true).await;
-    let (target, tab) = bind(&f).await;
-    let snap = snapshot(&f, &target, &tab).await;
-    let main_ref = ref_of(&snap, "main", "main-btn");
-
-    let result = BrowserClickTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target, "tab_id": tab, "ref": main_ref, "session": SESSION
-        }))
-        .await;
-
-    assert_eq!(structured(&result)["route"], "trusted");
-    assert!(result.content.iter().any(|content| matches!(
-        content,
-        Content::Text { text, .. } if text.contains("confirmed a target-state change")
-    )));
-    let public = public_click_result(&result);
-    assert_eq!(public["effect"], "confirmed", "{public}");
-    assert_eq!(public["route"], "trusted_input", "{public}");
-    assert_eq!(public["delivery"]["mode"], "background", "{public}");
-    assert_eq!(public["evidence"][0]["kind"], "value_readback", "{public}");
-    assert!(public["escalation"].is_null(), "{public}");
-    let mouse = recorded_calls(&f, "Input.dispatchMouseEvent");
-    assert_eq!(mouse.len(), 2, "press and release: {mouse:?}");
-}
-
-#[tokio::test]
-async fn trusted_ref_click_that_changes_nothing_is_unverifiable_with_readback() {
-    let f = fixture().await;
-    let (target, tab) = bind(&f).await;
-    let snap = snapshot(&f, &target, &tab).await;
-    let main_ref = ref_of(&snap, "main", "main-btn");
-
-    let result = BrowserClickTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target, "tab_id": tab, "ref": main_ref,
-            "delivery_mode": "foreground", "session": SESSION
-        }))
-        .await;
-
-    assert!(result.content.iter().any(|content| matches!(
-        content,
-        Content::Text { text, .. }
-            if text.contains("target state remained unchanged; application effect is unverifiable")
-    )));
-    let public = public_click_result(&result);
-    assert_eq!(public["effect"], "unverifiable", "{public}");
-    assert_eq!(public["route"], "trusted_input", "{public}");
-    assert_eq!(public["delivery"]["mode"], "foreground", "{public}");
-    assert_eq!(public["evidence"][0]["kind"], "value_readback", "{public}");
-    assert_eq!(
-        public["escalation"]["reason"], "effect_unconfirmed",
-        "{public}"
-    );
-}
-
-#[tokio::test]
-async fn trusted_ref_click_without_readback_is_unverifiable_without_evidence() {
-    let f = fixture_with(|state| {
-        state.trusted_click_changes_readback = true;
-        state.dom_click_readback_available = false;
+async fn same_bounds_without_a_complete_native_snapshot_still_refuses() {
+    let f = fixture_with(|st| {
+        same_bounds_peer_fixture(st, "Other page - Chrome");
+        st.native_peers = None;
     })
     .await;
-    let (target, tab) = bind(&f).await;
-    let snap = snapshot(&f, &target, &tab).await;
-    let main_ref = ref_of(&snap, "main", "main-btn");
-
-    let result = BrowserClickTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target, "tab_id": tab, "ref": main_ref, "session": SESSION
-        }))
-        .await;
-
-    let public = public_click_result(&result);
-    assert_eq!(public["effect"], "unverifiable", "{public}");
-    assert!(public["evidence"].is_null(), "{public}");
-    assert!(!recorded_calls(&f, "Input.dispatchMouseEvent").is_empty());
+    let s = bind_result(&f).await;
+    assert_eq!(s["refusal"]["code"], "browser_binding_ambiguous", "{s}");
 }
 
-#[tokio::test]
-async fn trusted_coordinate_click_has_no_target_to_read_back() {
-    let f = fixture_with(|state| state.trusted_click_changes_readback = true).await;
-    let (target, tab) = bind(&f).await;
-
-    let result = BrowserClickTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target, "tab_id": tab, "x": 10, "y": 20, "session": SESSION
-        }))
-        .await;
-
-    assert_eq!(structured(&result)["status"], "ok");
-    assert!(result.action_record.is_none());
-    assert!(recorded_calls(&f, "DOM.resolveNode").is_empty());
-    let public = ActionExecutionRecord::from_legacy(
-        "browser_click",
-        &json!({ "x": 10, "y": 20 }),
-        structured(&result),
-    )
-    .expect("browser click action record")
-    .public_result()
-    .expect("public browser click result");
-    let public = serde_json::to_value(public).expect("serialize public result");
-    assert_eq!(public["effect"], "unverifiable", "{public}");
-}
-
-#[tokio::test]
-async fn trusted_ref_click_whose_node_does_not_resolve_is_unverifiable_without_evidence() {
-    let f = fixture_with(|state| {
-        state.trusted_click_changes_readback = true;
-        state.resolve_node_fails = true;
+fn needs_setup_focus(reproofs_left: usize, reproof_owner: Option<i64>) -> Arc<FixtureFocus> {
+    Arc::new(FixtureFocus {
+        reproofs_left: StdMutex::new(Some(reproofs_left)),
+        reproof_owner,
+        ..Default::default()
     })
-    .await;
-    let (target, tab) = bind(&f).await;
-    let snap = snapshot(&f, &target, &tab).await;
-    let main_ref = ref_of(&snap, "main", "main-btn");
+}
 
-    let result = BrowserClickTool::new(f.engine.clone())
+async fn attach_existing_profile(f: &Fixture, session: &str, transport: &str) -> Value {
+    let prepared = BrowserPrepareTool::new(f.engine.clone())
         .invoke(json!({
-            "target_id": target, "tab_id": tab, "ref": main_ref, "session": SESSION
+            "pid": 1,
+            "window_id": 7,
+            "session": session,
+            "_transport_session_id": transport,
+            "strategy": { "kind": "existing_profile" }
         }))
         .await;
+    structured(&prepared).clone()
+}
 
-    assert!(result.content.iter().any(|content| matches!(
-        content,
-        Content::Text { text, .. } if text.contains("semantic target readback was unavailable")
-    )));
-    let public = public_click_result(&result);
-    assert_eq!(public["effect"], "unverifiable", "{public}");
-    assert!(public["evidence"].is_null(), "{public}");
-    assert_eq!(recorded_calls(&f, "Input.dispatchMouseEvent").len(), 2);
+async fn existing_profile_state(f: &Fixture, session: &str, transport: &str) -> Value {
+    let state = GetBrowserStateTool::new(f.engine.clone())
+        .invoke(json!({
+            "pid": 1,
+            "window_id": 7,
+            "session": session,
+            "_transport_session_id": transport
+        }))
+        .await;
+    structured(&state).clone()
+}
+
+fn assert_needs_setup(state: &Value, code: &str, session: &str) {
+    assert_eq!(state["status"], "refused", "{state}");
+    let refusal = &state["refusal"];
+    assert_eq!(refusal["code"], code, "{refusal}");
+    assert_eq!(refusal["detail"]["attachment"], "needs_setup", "{refusal}");
+    assert_eq!(
+        refusal["detail"]["next_call"],
+        json!({
+            "tool": "browser_prepare",
+            "arguments": {
+                "pid": 1,
+                "window_id": 7,
+                "session": session,
+                "strategy": { "kind": "existing_profile" },
+            },
+        }),
+        "{refusal}"
+    );
+}
+
+#[tokio::test]
+async fn get_browser_state_reports_a_lost_endpoint_as_needs_setup_until_prepare() {
+    for (owner, code, transport) in [
+        (None, "browser_requires_setup", "needs-setup-gone"),
+        (
+            Some(99),
+            "browser_endpoint_owner_mismatch",
+            "needs-setup-owner",
+        ),
+    ] {
+        let focus = needs_setup_focus(usize::MAX, owner);
+        let (f, _) = protected_existing_profile_fixture_with_consent(focus.clone(), false).await;
+        let prepared = attach_existing_profile(&f, transport, transport).await;
+        assert_eq!(prepared["status"], "ok", "{prepared}");
+        let state = existing_profile_state(&f, transport, transport).await;
+        assert_eq!(state["status"], "ok", "{state}");
+
+        // The endpoint is gone, or another process owns it.
+        *focus.reproofs_left.lock().unwrap() = Some(0);
+        let state = existing_profile_state(&f, transport, transport).await;
+        assert_needs_setup(&state, code, transport);
+        let grant = f
+            .engine
+            .existing_profile_grant(transport, Some(transport), 1)
+            .await
+            .unwrap()
+            .expect("the approval is kept");
+        assert!(matches!(
+            grant.attachment,
+            super::grant::Attachment::NeedsSetup { .. }
+        ));
+        assert_eq!(
+            f.engine
+                .pool
+                .shared_socket_holders(&f._server.ws_url())
+                .await,
+            None,
+            "a grant that needs setup holds no socket"
+        );
+
+        // Even once the endpoint is back, only browser_prepare attaches again.
+        *focus.reproofs_left.lock().unwrap() = None;
+        let state = existing_profile_state(&f, transport, transport).await;
+        assert_needs_setup(&state, code, transport);
+
+        let prepared = attach_existing_profile(&f, transport, transport).await;
+        assert_eq!(prepared["status"], "ok", "{prepared}");
+        let state = existing_profile_state(&f, transport, transport).await;
+        assert_eq!(state["status"], "ok", "{state}");
+        crate::session::fire_session_end(transport);
+    }
+}
+
+#[tokio::test]
+async fn a_reconnect_that_cannot_prove_the_endpoint_needs_setup() {
+    const TRANSPORT: &str = "needs-setup-reconnect";
+    // The bind proves the endpoint once; the reconnect's proof finds it gone.
+    let focus = needs_setup_focus(usize::MAX, None);
+    let (f, _) = protected_existing_profile_fixture_with_consent(focus.clone(), false).await;
+    let prepared = attach_existing_profile(&f, TRANSPORT, TRANSPORT).await;
+    assert_eq!(prepared["status"], "ok", "{prepared}");
+    let grant = f
+        .engine
+        .existing_profile_grant(TRANSPORT, Some(TRANSPORT), 1)
+        .await
+        .unwrap()
+        .unwrap();
+    // The socket is lost, so the next call has to reconnect.
+    f.engine
+        .pool
+        .release_existing(&grant.endpoint_ws_url, grant.generation)
+        .await;
+    *focus.reproofs_left.lock().unwrap() = Some(1);
+
+    let state = existing_profile_state(&f, TRANSPORT, TRANSPORT).await;
+    assert_needs_setup(&state, "browser_requires_setup", TRANSPORT);
+    let grant = f
+        .engine
+        .existing_profile_grant(TRANSPORT, Some(TRANSPORT), 1)
+        .await
+        .unwrap()
+        .expect("the approval is kept");
+    assert!(matches!(
+        grant.attachment,
+        super::grant::Attachment::NeedsSetup { .. }
+    ));
+    assert_eq!(
+        grant.reconnect_attempts_remaining,
+        super::grant::MAX_RECONNECT_ATTEMPTS
+    );
+    crate::session::fire_session_end(TRANSPORT);
+}
+
+#[tokio::test]
+async fn an_ended_session_parks_its_socket_until_every_session_is_revoked() {
+    const TRANSPORT: &str = "parked-revoke-all";
+    let (f, _) = protected_existing_profile_fixture().await;
+    let prepared = attach_existing_profile(&f, TRANSPORT, TRANSPORT).await;
+    assert_eq!(prepared["status"], "ok", "{prepared}");
+    let url = f._server.ws_url();
+
+    crate::session::fire_session_end(TRANSPORT);
+    assert_eq!(
+        f.engine.pool.shared_socket_holders(&url).await,
+        Some(1),
+        "the parked grant keeps the consented socket open"
+    );
+    assert!(f
+        .engine
+        .existing_profile_grant(TRANSPORT, Some(TRANSPORT), 1)
+        .await
+        .unwrap()
+        .is_none());
+
+    f.engine.close_parked_sockets().await;
+    assert_eq!(f.engine.pool.shared_socket_holders(&url).await, None);
+}
+
+#[tokio::test]
+async fn revoking_a_grant_also_closes_the_socket_an_ended_session_parked() {
+    let (f, _) = protected_existing_profile_fixture().await;
+    let parked =
+        attach_existing_profile(&f, "parked-then-revoked-a", "parked-then-revoked-a").await;
+    assert_eq!(parked["status"], "ok", "{parked}");
+    crate::session::fire_session_end("parked-then-revoked-a");
+    let joined =
+        attach_existing_profile(&f, "parked-then-revoked-b", "parked-then-revoked-b").await;
+    assert_eq!(joined["status"], "ok", "{joined}");
+    assert_eq!(joined["side_effects"]["displayed_consent_prompt"], false);
+    let url = f._server.ws_url();
+    assert_eq!(f.engine.pool.shared_socket_holders(&url).await, Some(2));
+
+    // A security end of the only attached grant closes the socket, as it
+    // did when a parked socket had no holder at all.
+    f.engine
+        .revoke_existing_profile_grant("parked-then-revoked-b", Some("parked-then-revoked-b"), 1)
+        .await;
+    assert_eq!(f.engine.pool.shared_socket_holders(&url).await, None);
+    crate::session::fire_session_end("parked-then-revoked-b");
+}
+
+#[tokio::test]
+async fn a_reconnect_whose_platform_proof_refuses_the_owner_needs_setup() {
+    const TRANSPORT: &str = "needs-setup-reconnect-refused";
+    let focus = Arc::new(FixtureFocus {
+        reproof_refuses: true,
+        ..Default::default()
+    });
+    let (f, _) = protected_existing_profile_fixture_with_consent(focus.clone(), false).await;
+    let prepared = attach_existing_profile(&f, TRANSPORT, TRANSPORT).await;
+    assert_eq!(prepared["status"], "ok", "{prepared}");
+    let grant = f
+        .engine
+        .existing_profile_grant(TRANSPORT, Some(TRANSPORT), 1)
+        .await
+        .unwrap()
+        .unwrap();
+    f.engine
+        .pool
+        .release_existing(&grant.endpoint_ws_url, grant.generation)
+        .await;
+    // The bind's proof passes; the reconnect's proof is refused.
+    *focus.reproofs_left.lock().unwrap() = Some(1);
+
+    let state = existing_profile_state(&f, TRANSPORT, TRANSPORT).await;
+    assert_needs_setup(&state, "browser_endpoint_owner_mismatch", TRANSPORT);
+    crate::session::fire_session_end(TRANSPORT);
+}
+
+#[tokio::test]
+async fn a_session_end_ends_every_parked_hold_on_a_socket_that_is_already_gone() {
+    let (f, _) = protected_existing_profile_fixture().await;
+    let generation = |session: &'static str| {
+        let engine = f.engine.clone();
+        async move {
+            engine
+                .existing_profile_grant(session, Some(session), 1)
+                .await
+                .unwrap()
+                .unwrap()
+                .generation
+        }
+    };
+    let a = attach_existing_profile(&f, "park-dead-socket-a", "park-dead-socket-a").await;
+    assert_eq!(a["status"], "ok", "{a}");
+    let a_generation = generation("park-dead-socket-a").await;
+    let b = attach_existing_profile(&f, "park-dead-socket-b", "park-dead-socket-b").await;
+    assert_eq!(b["status"], "ok", "{b}");
+    let b_generation = generation("park-dead-socket-b").await;
+    crate::session::fire_session_end("park-dead-socket-a");
+    assert!(f
+        .engine
+        .existing_profile_grants
+        .all_parked()
+        .iter()
+        .any(|parked| parked.generation == a_generation));
+
+    // The socket goes away while B still uses it; then B's session ends.
+    let url = f._server.ws_url();
+    f.engine.pool.release_existing(&url, a_generation).await;
+    f.engine.pool.release_existing(&url, b_generation).await;
+    crate::session::fire_session_end("park-dead-socket-b");
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !f.engine.existing_profile_grants.all_parked().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("no grant stays parked on a socket that is gone");
 }

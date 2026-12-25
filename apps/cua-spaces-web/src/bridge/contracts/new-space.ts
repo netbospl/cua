@@ -49,14 +49,14 @@ export interface LocalStatus {
   containerImage?: string;
   macosImage?: string | null;
   error: string | null;
-  /** What the host can do about `error` (Windows: install or start Docker Desktop). */
+  /** What the host can do about `error` (Windows: set up WSL 2). */
   fix?: RuntimeFix | null;
   hostArch?: string;
   storage?: LocalStorage | null;
 }
 
 /** `spaces.fixRuntime`'s actions. */
-export type RuntimeFixAction = "install-docker" | "start-docker" | "restart-app" | "open-windows-features";
+export type RuntimeFixAction = "setup-wsl" | "restart-app" | "open-windows-features";
 
 /** A step the host offers next to "no local runtime" (`LocalStatus.fix`). */
 export interface RuntimeFix {
@@ -153,6 +153,9 @@ export interface NewSpaceOptions {
    * what it knows so far, without this machine's runtimes or storage. The
    * page asks again once the host is ready. */
   pending?: boolean;
+  /** Why reading your other computers (`Spaces.hosts()`) failed or timed out,
+   * when it did. Null or absent when the read succeeded. */
+  hostsError?: string | null;
 }
 
 /* ---- The wizard (state, actions, view) ----------------------------------- */
@@ -388,7 +391,7 @@ export interface CloudTarget {
   region?: string;
   project?: string;
   environment?: string;
-  /** `oidc` for AWS through Cua's issuer. */
+  /** Empty: the cloud's own local sign-in or token. */
   auth?: string;
   budget_usd_month?: number;
   /** The largest machine, `4x16`. */

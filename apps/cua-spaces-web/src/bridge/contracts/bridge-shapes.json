@@ -4571,6 +4571,12 @@
         },
         "pending": {
           "type": "boolean"
+        },
+        "hostsError": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -4914,8 +4920,9 @@
       "properties": {
         "action": {
           "enum": [
-            "install-docker",
-            "start-docker",
+            "setup-wsl",
+            "restart-app",
+            "open-windows-features",
             null
           ]
         },
@@ -7624,6 +7631,12 @@
         },
         "pending": {
           "type": "boolean"
+        },
+        "hostsError": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -10175,6 +10188,12 @@
       "required": [
         "applied"
       ]
+    },
+    "notifications.delete": {
+      "type": "null"
+    },
+    "notifications.deleteAll": {
+      "type": "null"
     },
     "notifications.list": {
       "type": "array",
@@ -14631,6 +14650,12 @@
       "required": [
         "applied"
       ]
+    },
+    "notifications.delete": {
+      "type": "null"
+    },
+    "notifications.deleteAll": {
+      "type": "null"
     },
     "notifications.list": {
       "type": "array",

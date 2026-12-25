@@ -19,6 +19,7 @@ window) and the bridge to the app core.
 | Menu bar | The Cua mark (template); status line, Open, New Space, Settings, Quit |
 | Launch at login | Settings → General: `SMAppService.mainApp`, showing what macOS reports (on, off, waiting for approval with a button to Login Items, not found); the first run's Done page (the web onboarding's) ticks it. A login launch opens without the main window, and the app's daemon (host Spaces, persistent agents, Cua Volume) starts with it |
 | Join with a code | `host.joinWithCode` runs the bundled `cua host setup --pair <code>` (3 minute limit); `cua://add/<CODE>` opens Machines at `?join=<CODE>` and the page asks before joining |
+| Installer cleanup | A launch from an Applications folder ejects mounted read-only volumes that hold Cua Spaces (`InstallerCleanup`); the downloaded installer is left alone |
 | Notch panel | The "N Spaces" tab, Space tiles with live thumbnails, and the Teleport prompt; hover opens it after 300 ms, a dragged window or file drops on a tile. Window drags need Accessibility; the panel says so with an Open Settings button |
 | Teams billing | Settings shows a failed-payment notice for a Teams plan, and adding a team computer without a paid plan fails at once with an Upgrade button (owner) or "Ask the team owner" (member) |
 
@@ -358,7 +359,7 @@ before they are all there.
 
 `--prefix` is resolved first (`..` and symlinks included) and refused when the
 app or `cua-local` would land on, or inside, anything the released Cua Spaces
-owns: `/Applications`, `~/.cua`, `~/.local/bin/cua`, `~/.lume`, `~/Cua Volume`.
+owns: `/Applications`, `~/.cua`, `~/.local/bin/cua-spaces`, `~/.local/bin/cua`, `~/.lume`, `~/Cua Volume`.
 
 The Local build shares nothing with the released app. Every name comes from
 `CuaChannel::Local` (`libs/cua/crates/cua-home/src/channel.rs`):
@@ -367,14 +368,14 @@ The Local build shares nothing with the released app. Every name comes from
 |---|---|---|
 | App | `/Applications/Cua Spaces.app` | `~/Applications/Cua Spaces Local.app` |
 | Bundle id | `com.trycua.spaces.macos` | `com.trycua.spaces.macos.local` |
-| CLI | `~/.local/bin/cua` | `~/.local/bin/cua-local` |
+| CLI | `~/.local/bin/cua-spaces` | `~/.local/bin/cua-local` |
 | Home | `~/.cua` | `~/.cua-local` |
 | Backend | production | staging (`CUA_ENV=prod` opts in) |
 | URL scheme | `cua://` | `cua-local://` |
 | Updates | Sparkle | none |
 
 The script builds the web UI as the release build does (`pnpm install
---ignore-workspace --frozen-lockfile`, `pnpm build` in `apps/cua-spaces-web`;
+--frozen-lockfile`, `pnpm build` in `apps/cua-spaces-web`;
 `--skip-web-build` or `CUA_WEBUI_DIST` use a build that is already there) and
 stops, with a message, when there is none: without it the app says "The new UI
 is not in this build". Then it builds the library, the `cua` CLI and
@@ -387,7 +388,7 @@ It copies the app to a staging folder, signs it, checks the signature, the bundl
 and that there is no update feed, and only then swaps it in. If the copy does
 not verify it puts the previous Local app back. It refuses to replace anything
 at the Local path that is not a Cua Spaces Local bundle, and it never writes to
-`/Applications/Cua Spaces.app`, `~/.local/bin/cua`, `~/.cua` or `~/.lume`.
+`/Applications/Cua Spaces.app`, `~/.local/bin/cua-spaces`, `~/.local/bin/cua`, `~/.cua` or `~/.lume`.
 `cua-local` is a link to the `cua` inside the app; no shell profile is edited,
 so put `~/.local/bin` on your PATH. It names itself in what it prints: its help,
 its hints and its error messages tell you to run `cua-local host setup`, never

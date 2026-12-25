@@ -170,7 +170,16 @@ Refusals use `{"ok":false,"code":"<code>","detail":"<code>"}`. Codes
 include `lane_busy`, `lane_not_claimed`, `stale_target`, `stale_geometry`,
 `session_unavailable`, `unsupported_layout`, `primary_target_busy`,
 `agent_target_busy`, `lease_expired`, `action_not_admitted`, `lease_busy`,
-`client_not_bound`, `replay`, `unsupported`, and `invalid_request`.
+`client_not_bound`, `replay`, `unsupported`, `invalid_request`, and
+`foreground_interrupted`.
+
+When the user's own input or a focus change on the user's seat retires a bound
+foreground target (`foreground_interrupted`, `primary_target_busy`), the next
+action on that binding is refused with that code, not `stale_target`. A
+pointer notification counts as the user's input only when the cursor moved:
+Hyprland also emits pointer motion for its own refocus passes (a layer surface,
+popup or subsurface mapping, a workspace change) with the cursor where it was,
+and those never retire a target.
 
 ## Exact-target foreground extension
 
@@ -183,7 +192,13 @@ foreground binding; primary focus and cursor position may change. This route
 makes no promise to restore focus or cursor position after delivery.
 
 Before taking over primary input, the plugin must refuse held physical keys or
-buttons, active grabs, pointer constraints, and drag-and-drop. It requires a
+buttons, active grabs, pointer constraints, and drag-and-drop. A keyboard-only
+`KEY` request (capability `2`) is admitted while constrained only when the
+target window already holds exact keyboard focus and the active pointer
+constraint is verified to belong to the target's root surface or a subsurface of
+it; `CLICK`, `SCROLL`, `DRAG`, and `ACTIVATE`, unfocused targets, constraints
+held by another window or popup, and constraints whose owner cannot be verified
+still refuse with `foreground_constraint`. It requires a
 single primary seat binding, excluding its own agent seats by resource identity,
 and refuses binding or input-resource changes during dispatch. Foreground
 keyboard delivery never changes the human keyboard's modifiers or locks, so the

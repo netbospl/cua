@@ -1,25 +1,20 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Read a `start_recording` output directory into the inputs the
-//! renderer needs: `SessionMetadata` block, sorted `[ClickEvent]`,
-//! sorted `[CursorSample]`, and sorted `[ActionSpan]`. Pure file I/O
-//! and JSON parsing — cross-platform.
+//! Read a `start_recording` output directory into the inputs the renderer
+//! needs: the session metadata, the clicks and the turn spans.
 //!
-//! Reference: `libs/cua-driver/swift/Sources/CuaDriverCore/Recording/Render/TrajectoryLoader.swift`
-//!
-//! Failure philosophy: missing optional files (cursor.jsonl, no
-//! click-class turns) degrade to empty vectors; the renderer copes
-//! with zero clicks (output = raw input re-encoded, no zoom). Missing
-//! structurally-required files (session.json, recording.mp4) return
-//! a hard `LoadError` since a render with no video has nothing to do.
+//! A recording without clicks still renders (the input re-encoded, no zoom).
+//! A missing session.json or recording.mp4 is a hard `LoadError`, since a
+//! render with no video has nothing to do.
 
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::recording_zoom::{ActionSpan, ClickEvent, CursorSample, WindowBounds};
+use crate::recording_fast_forward::TurnSpan;
+use crate::recording_zoom::ClickEvent;
 
 // ── public types ─────────────────────────────────────────────────────────────
 
@@ -27,7 +22,6 @@ use crate::recording_zoom::{ActionSpan, ClickEvent, CursorSample, WindowBounds};
 pub struct SessionMetadata {
     pub video_width: u32,
     pub video_height: u32,
-    pub cursor_sample_count: usize,
     /// Display backing-scale factor (1.0 on non-Retina, 2.0 on Retina).
     /// Multiplies cursor-space points → video pixels.
     pub display_scale_factor: f64,
@@ -39,11 +33,10 @@ pub struct SessionMetadata {
 pub struct LoadedTrajectory {
     pub metadata: SessionMetadata,
     pub clicks: Vec<ClickEvent>,
-    pub cursor_samples: Vec<CursorSample>,
-    /// All action turns (click/type-class) projected as spans, for
-    /// variable-speed playback. Empty when the trajectory has no
-    /// addressable timing data.
-    pub action_spans: Vec<ActionSpan>,
+    /// Every recorded turn's start and end, sorted by start. Drives
+    /// `recording render --fast-forward`. Empty when no turn recorded its
+    /// timing.
+    pub turn_spans: Vec<TurnSpan>,
 }
 
 #[derive(Debug, Error)]
@@ -52,7 +45,10 @@ pub enum LoadError {
     SessionMissing(PathBuf),
     #[error("session.json at {0} is malformed: {1}")]
     SessionMalformed(PathBuf, String),
-    #[error("recording.mp4 not found at {0}")]
+    #[error(
+        "recording.mp4 not found at {0}; record with video on \
+         (`cua-driver recording start <dir> --video`, or `record_video: true` for start_recording)"
+    )]
     VideoMissing(PathBuf),
 }
 
@@ -60,7 +56,6 @@ pub enum LoadError {
 
 pub fn load(dir: &Path) -> Result<LoadedTrajectory, LoadError> {
     let session_path = dir.join("session.json");
-    let cursor_path = dir.join("cursor.jsonl");
     let video_path = dir.join("recording.mp4");
 
     let metadata = load_session_metadata(&session_path, &video_path)?;
@@ -68,15 +63,10 @@ pub fn load(dir: &Path) -> Result<LoadedTrajectory, LoadError> {
         return Err(LoadError::VideoMissing(video_path));
     }
 
-    let cursor_samples = load_cursor_samples(&cursor_path);
-    let clicks = load_clicks(dir);
-    let action_spans = load_action_spans(dir);
-
     Ok(LoadedTrajectory {
         metadata,
-        clicks,
-        cursor_samples,
-        action_spans,
+        clicks: load_clicks(dir),
+        turn_spans: load_turn_spans(dir),
     })
 }
 
@@ -109,12 +99,6 @@ fn load_session_metadata(
         }
     }
 
-    let cursor_sample_count = v
-        .get("cursor")
-        .and_then(|c| c.get("sample_count"))
-        .and_then(|x| x.as_u64())
-        .unwrap_or(0) as usize;
-
     let display_scale_factor = v
         .get("display_scale_factor")
         .and_then(|x| x.as_f64())
@@ -123,7 +107,6 @@ fn load_session_metadata(
     Ok(SessionMetadata {
         video_width,
         video_height,
-        cursor_sample_count,
         display_scale_factor,
         video_path: video_path.to_owned(),
     })
@@ -161,81 +144,20 @@ fn probe_video_dimensions(video_path: &Path) -> Option<(u32, u32)> {
     Some((w, h))
 }
 
-// ── cursor.jsonl ─────────────────────────────────────────────────────────────
-
-fn load_cursor_samples(path: &Path) -> Vec<CursorSample> {
-    if !path.exists() {
-        return Vec::new();
-    }
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(_) => return Vec::new(),
-    };
-    let mut out: Vec<CursorSample> = Vec::with_capacity(text.len() / 48);
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let v: Value = match serde_json::from_str(line) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        let t_ms = double_value(v.get("t_ms")).unwrap_or(0.0);
-        let x = match double_value(v.get("x")) {
-            Some(x) => x,
-            None => continue,
-        };
-        let y = match double_value(v.get("y")) {
-            Some(y) => y,
-            None => continue,
-        };
-        out.push(CursorSample { t_ms, x, y });
-    }
-    out.sort_by(|a, b| {
-        a.t_ms
-            .partial_cmp(&b.t_ms)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    out
-}
-
 // ── turn-*/action.json → clicks ──────────────────────────────────────────────
 
 fn load_clicks(dir: &Path) -> Vec<ClickEvent> {
-    let mut out = Vec::new();
-    let entries = match std::fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(_) => return out,
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name_s = name.to_string_lossy();
-        if !name_s.starts_with("turn-") {
-            continue;
-        }
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let action_path = path.join("action.json");
-        if let Some(c) = parse_click_turn(&action_path) {
-            out.push(c);
-        }
-    }
-    out.sort_by(|a, b| {
-        a.t_ms
-            .partial_cmp(&b.t_ms)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    out
+    let mut clicks: Vec<ClickEvent> = turn_dirs(dir)
+        .filter_map(|path| parse_click_turn(&path.join("action.json")))
+        .collect();
+    clicks.sort_by(|a, b| a.t_ms.total_cmp(&b.t_ms));
+    clicks
 }
 
 fn parse_click_turn(action_path: &Path) -> Option<ClickEvent> {
     let text = std::fs::read_to_string(action_path).ok()?;
     let v: Value = serde_json::from_str(&text).ok()?;
-    let tool = v.get("tool")?.as_str()?;
-    if !is_click_class_tool(tool) {
+    if !is_recorded_click(&v) {
         return None;
     }
 
@@ -288,105 +210,104 @@ fn parse_screen_from_summary(summary: &str) -> Option<(f64, f64)> {
     Some((x, y))
 }
 
-fn is_click_class_tool(name: &str) -> bool {
-    matches!(name, "click" | "double_click" | "right_click")
-}
-
-fn is_click_or_type_class_tool(name: &str) -> bool {
+/// Existing trajectories can contain the old dedicated gesture names.
+pub fn is_recorded_click(action: &Value) -> bool {
     matches!(
-        name,
-        "click" | "double_click" | "right_click" | "type_text" | "type_text_chars"
-    )
+        action["tool"].as_str(),
+        Some("click" | "double_click" | "right_click")
+    ) && action["arguments"]["button"] != "none"
 }
 
-// ── turn-*/action.json → action spans ────────────────────────────────────────
+// ── turn-*/action.json → turn spans ──────────────────────────────────────────
 
-fn load_action_spans(dir: &Path) -> Vec<ActionSpan> {
-    let mut spans = Vec::new();
-    let entries = match std::fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(_) => return spans,
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name_s = name.to_string_lossy();
-        if !name_s.starts_with("turn-") {
-            continue;
-        }
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        if let Some(s) = parse_action_span(&path.join("action.json")) {
-            spans.push(s);
-        }
-    }
-    spans.sort_by(|a, b| {
-        a.start_ms
-            .partial_cmp(&b.start_ms)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+fn load_turn_spans(dir: &Path) -> Vec<TurnSpan> {
+    let mut spans: Vec<TurnSpan> = turn_dirs(dir)
+        .filter_map(|path| {
+            let text = std::fs::read_to_string(path.join("action.json")).ok()?;
+            let v: Value = serde_json::from_str(&text).ok()?;
+            let end_ms = double_value(v.get("t_ms_from_session_start"))?;
+            let start_ms = double_value(v.get("t_start_ms_from_session_start")).unwrap_or(end_ms);
+            Some(TurnSpan { start_ms, end_ms })
+        })
+        .collect();
+    spans.sort_by(|a, b| a.start_ms.total_cmp(&b.start_ms));
     spans
 }
 
-fn parse_action_span(action_path: &Path) -> Option<ActionSpan> {
-    let text = std::fs::read_to_string(action_path).ok()?;
-    let v: Value = serde_json::from_str(&text).ok()?;
-    let tool = v.get("tool")?.as_str()?;
-    if !is_click_or_type_class_tool(tool) {
-        return None;
-    }
-
-    let end_ms = double_value(v.get("t_ms_from_session_start"))?;
-    let start_ms = double_value(v.get("t_start_ms_from_session_start")).unwrap_or(end_ms);
-
-    let window_bounds = v.get("window_bounds").and_then(|wb| {
-        let x = double_value(wb.get("x"))?;
-        let y = double_value(wb.get("y"))?;
-        let width = double_value(wb.get("width"))?;
-        let height = double_value(wb.get("height"))?;
-        if width > 0.0 && height > 0.0 {
-            Some(WindowBounds {
-                x,
-                y,
-                width,
-                height,
-            })
-        } else {
-            None
-        }
-    });
-
-    let click_point = v.get("click_point").and_then(|cp| {
-        let x = double_value(cp.get("x"))?;
-        let y = double_value(cp.get("y"))?;
-        Some((x, y))
-    });
-
-    Some(ActionSpan {
-        start_ms,
-        end_ms,
-        window_bounds,
-        click_point,
-        focus_waypoints: None,
-    })
+fn turn_dirs(dir: &Path) -> impl Iterator<Item = PathBuf> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("turn-"))
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
 }
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 
 fn double_value(v: Option<&Value>) -> Option<f64> {
     let v = v?;
-    if let Some(d) = v.as_f64() {
-        return Some(d);
+    v.as_f64().or_else(|| v.as_str()?.parse().ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
     }
-    if let Some(i) = v.as_i64() {
-        return Some(i as f64);
+
+    #[test]
+    fn hover_is_not_a_click_or_a_zoom_target_in_a_recording() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("action.json");
+        write(
+            &path,
+            r#"{"tool":"click","arguments":{"x":2,"y":3,"button":"none"},"t_ms_from_session_start":7}"#,
+        );
+        assert!(parse_click_turn(&path).is_none());
+        for tool in ["click", "double_click", "right_click"] {
+            assert!(is_recorded_click(&serde_json::json!({"tool":tool})));
+        }
     }
-    if let Some(u) = v.as_u64() {
-        return Some(u as f64);
+
+    #[test]
+    fn every_timed_turn_becomes_a_turn_span() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            &root.join("session.json"),
+            r#"{"video":{"width":640,"height":480}}"#,
+        );
+        write(&root.join("recording.mp4"), "");
+        write(
+            &root.join("turn-00002/action.json"),
+            r#"{"tool":"press_key","t_ms_from_session_start":9000}"#,
+        );
+        write(
+            &root.join("turn-00001/action.json"),
+            r#"{"tool":"scroll","t_start_ms_from_session_start":4000,"t_ms_from_session_start":4300}"#,
+        );
+        // No timing, and no action.json at all: neither yields a span.
+        write(&root.join("turn-00003/action.json"), r#"{"tool":"click"}"#);
+        std::fs::create_dir_all(root.join("turn-00004")).unwrap();
+
+        let traj = load(root).unwrap();
+        assert_eq!(
+            traj.turn_spans,
+            vec![
+                TurnSpan {
+                    start_ms: 4000.0,
+                    end_ms: 4300.0
+                },
+                TurnSpan {
+                    start_ms: 9000.0,
+                    end_ms: 9000.0
+                },
+            ]
+        );
     }
-    if let Some(s) = v.as_str() {
-        return s.parse().ok();
-    }
-    None
 }

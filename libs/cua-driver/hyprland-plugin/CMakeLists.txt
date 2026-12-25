@@ -86,9 +86,17 @@ if(BUILD_TESTING)
         COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/foreground_modifiers_test.py)
     set_tests_properties(cua_hyprland_foreground_modifiers_test PROPERTIES
         ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER}")
+    add_test(NAME cua_hyprland_foreground_constraint_test
+        COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/foreground_constraint_test.py)
+    set_tests_properties(cua_hyprland_foreground_constraint_test PROPERTIES
+        ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER}")
     add_test(NAME cua_hyprland_agent_key_repeat_test
         COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/agent_key_repeat_test.py)
     set_tests_properties(cua_hyprland_agent_key_repeat_test PROPERTIES
+        ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER}")
+    add_test(NAME cua_hyprland_xwayland_inert_seat_test
+        COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/xwayland_inert_seat_test.py)
+    set_tests_properties(cua_hyprland_xwayland_inert_seat_test PROPERTIES
         ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER}")
 
     add_executable(cua_hyprland_passive_pointer_target_test tests/passive_pointer_target_test.cpp)
@@ -115,6 +123,18 @@ if(BUILD_TESTING)
     target_compile_options(cua_hyprland_drag_geometry_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
     add_test(NAME cua_hyprland_drag_geometry_test COMMAND cua_hyprland_drag_geometry_test)
 
+    add_executable(cua_hyprland_external_pointer_motion_test tests/external_pointer_motion_test.cpp)
+    target_compile_features(cua_hyprland_external_pointer_motion_test PRIVATE cxx_std_26)
+    target_include_directories(cua_hyprland_external_pointer_motion_test PRIVATE src)
+    target_compile_options(cua_hyprland_external_pointer_motion_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    add_test(NAME cua_hyprland_external_pointer_motion_test COMMAND cua_hyprland_external_pointer_motion_test)
+
+    add_executable(cua_hyprland_wheel_steps_test tests/wheel_steps_test.cpp)
+    target_compile_features(cua_hyprland_wheel_steps_test PRIVATE cxx_std_26)
+    target_include_directories(cua_hyprland_wheel_steps_test PRIVATE src)
+    target_compile_options(cua_hyprland_wheel_steps_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    add_test(NAME cua_hyprland_wheel_steps_test COMMAND cua_hyprland_wheel_steps_test)
+
     add_test(NAME cua_hyprland_cmake_api_test
         COMMAND ${CMAKE_COMMAND}
             -S ${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake-api
@@ -125,16 +145,22 @@ if(BUILD_TESTING)
     target_compile_options(cua_hyprland_protocol_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
     add_test(NAME cua_hyprland_protocol_test COMMAND cua_hyprland_protocol_test)
 
+    add_executable(cua_hyprland_session_availability_test tests/session_availability_test.cpp)
+    target_compile_features(cua_hyprland_session_availability_test PRIVATE cxx_std_26)
+    target_include_directories(cua_hyprland_session_availability_test PRIVATE src)
+    target_compile_options(cua_hyprland_session_availability_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    add_test(NAME cua_hyprland_session_availability_test COMMAND cua_hyprland_session_availability_test)
+
     add_executable(cua_hyprland_status_test tests/status_test.cpp)
     target_link_libraries(cua_hyprland_status_test PRIVATE cua_hyprland_protocol)
     target_compile_options(cua_hyprland_status_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
     add_test(NAME cua_hyprland_status_test COMMAND cua_hyprland_status_test)
 
-    foreach(api_variant IN ITEMS socket1 legacy)
-        if(api_variant STREQUAL "socket1")
-            set(api_value 1)
-        else()
+    foreach(api_variant IN ITEMS socket1 legacy no_hyprlang)
+        if(api_variant STREQUAL "legacy")
             set(api_value 0)
+        else()
+            set(api_value 1)
         endif()
         add_library(cua_hyprland_plugin_api_${api_variant}_compile_test
             OBJECT src/plugin.cpp)
@@ -143,7 +169,8 @@ if(BUILD_TESTING)
         target_compile_definitions(cua_hyprland_plugin_api_${api_variant}_compile_test
             PRIVATE
             CUA_HYPRLAND_PLUGIN_VERSION="${PROJECT_VERSION}"
-            CUA_HYPRLAND_SOCKET1_API=${api_value})
+            CUA_HYPRLAND_SOCKET1_API=${api_value}
+            $<$<STREQUAL:${api_variant},no_hyprlang>:CUA_MOCK_NO_HYPRLANG=1>)
         target_compile_options(cua_hyprland_plugin_api_${api_variant}_compile_test
             PRIVATE -Wall -Wextra -Wpedantic -Werror -Wno-return-type-c-linkage)
         target_include_directories(cua_hyprland_plugin_api_${api_variant}_compile_test
@@ -200,11 +227,11 @@ if(UNIX)
         target_link_libraries(cua_hyprland_transport_test PRIVATE cua_hyprland_transport)
         add_test(NAME cua_hyprland_transport_test COMMAND cua_hyprland_transport_test)
 
-        foreach(api_variant IN ITEMS socket1 legacy)
-            if(api_variant STREQUAL "socket1")
-                set(api_value 1)
-            else()
+        foreach(api_variant IN ITEMS socket1 legacy no_hyprlang)
+            if(api_variant STREQUAL "legacy")
                 set(api_value 0)
+            else()
+                set(api_value 1)
             endif()
             add_executable(cua_hyprland_plugin_api_${api_variant}_test
                 tests/plugin_api_test.cpp
@@ -212,7 +239,8 @@ if(UNIX)
             target_compile_features(cua_hyprland_plugin_api_${api_variant}_test
                 PRIVATE cxx_std_26)
             target_compile_definitions(cua_hyprland_plugin_api_${api_variant}_test
-                PRIVATE CUA_HYPRLAND_SOCKET1_API=${api_value})
+                PRIVATE CUA_HYPRLAND_SOCKET1_API=${api_value}
+                $<$<STREQUAL:${api_variant},no_hyprlang>:CUA_MOCK_NO_HYPRLANG=1>)
             target_compile_options(cua_hyprland_plugin_api_${api_variant}_test PRIVATE
                 -Wall -Wextra -Wpedantic -Werror -Wno-return-type-c-linkage)
             target_include_directories(cua_hyprland_plugin_api_${api_variant}_test PRIVATE
@@ -252,8 +280,19 @@ if(CUA_HYPRLAND_BUILD_PLUGIN)
 
     add_library(cua_hyprland_plugin MODULE src/plugin.cpp)
     if(CUA_HYPRLAND_TEST_INPUT OR CUA_HYPRLAND_INPUT)
-        cua_detect_hyprland_window_api(cua_hyprland_window_backend_api
+        cua_detect_hyprland_manager_api(cua_hyprland_manager_namespace_api
             "${HYPRLAND_INCLUDE_DIRS}" "${HYPRLAND_CFLAGS_OTHER}")
+        if(cua_hyprland_manager_namespace_api STREQUAL "1")
+            message(STATUS "Using Hyprland namespaced manager API")
+        elseif(cua_hyprland_manager_namespace_api STREQUAL "0")
+            message(STATUS "Using Hyprland global manager API")
+        else()
+            message(FATAL_ERROR
+                "Hyprland ${HYPRLAND_VERSION} headers expose no supported manager API")
+        endif()
+        cua_detect_hyprland_window_api(cua_hyprland_window_backend_api
+            "${HYPRLAND_INCLUDE_DIRS}" "${HYPRLAND_CFLAGS_OTHER}"
+            "${cua_hyprland_manager_namespace_api}")
         if(cua_hyprland_window_backend_api STREQUAL "1")
             message(STATUS "Using Hyprland window-backend input API")
         elseif(cua_hyprland_window_backend_api STREQUAL "0")
@@ -262,10 +301,25 @@ if(CUA_HYPRLAND_BUILD_PLUGIN)
             message(FATAL_ERROR
                 "Hyprland ${HYPRLAND_VERSION} headers expose no supported window input API")
         endif()
+        cua_detect_hyprland_xwayland_api(cua_hyprland_xwayland_namespace_api
+            "${HYPRLAND_INCLUDE_DIRS}" "${HYPRLAND_CFLAGS_OTHER}")
+        if(cua_hyprland_xwayland_namespace_api STREQUAL "1")
+            message(STATUS "Using Hyprland namespaced XWayland API")
+        elseif(cua_hyprland_xwayland_namespace_api STREQUAL "0")
+            message(STATUS "Using Hyprland global XWayland API")
+        elseif(cua_hyprland_xwayland_namespace_api STREQUAL "disabled")
+            message(STATUS "Building without Hyprland XWayland support (NO_XWAYLAND)")
+            set(cua_hyprland_xwayland_namespace_api 0)
+        else()
+            message(FATAL_ERROR
+                "Hyprland ${HYPRLAND_VERSION} headers expose no supported XWayland API")
+        endif()
         target_sources(cua_hyprland_plugin PRIVATE src/input_experiment.cpp src/user_seat_guard.cpp
             src/ime_popup_guard.cpp)
         target_compile_definitions(cua_hyprland_plugin PRIVATE
-            CUA_HYPRLAND_WINDOW_BACKEND_API=${cua_hyprland_window_backend_api})
+            CUA_HYPRLAND_MANAGER_NAMESPACE_API=${cua_hyprland_manager_namespace_api}
+            CUA_HYPRLAND_WINDOW_BACKEND_API=${cua_hyprland_window_backend_api}
+            CUA_HYPRLAND_XWAYLAND_NAMESPACE_API=${cua_hyprland_xwayland_namespace_api})
     endif()
     if(CUA_HYPRLAND_INPUT)
         target_compile_definitions(cua_hyprland_plugin PRIVATE CUA_HYPRLAND_INPUT=1)

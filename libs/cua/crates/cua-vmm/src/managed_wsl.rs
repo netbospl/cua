@@ -50,11 +50,10 @@ use super::Pin;
 use crate::error::{Result, VmmError};
 use crate::host;
 
-/// The Ubuntu release of the pinned rootfs. Ubuntu, not Alpine: cua's engine
-/// helper (checkpoints, egress rules) runs in a privileged container that
-/// bind-mounts the engine's `/usr` and starts `/usr/bin/sleep`, and calls
-/// `chroot`, so the engine's Linux must have Ubuntu's merged-`/usr`
-/// layout and GNU userland, as the Mac's runtime (Colima's Ubuntu) does.
+/// The Ubuntu release of the pinned rootfs. Kept on Ubuntu rather than Alpine
+/// so the managed Windows runtime matches the Mac runtime's (Colima's) GNU
+/// userland and ships `docker.io`, `nftables`, `iproute2`, `socat` and the
+/// tools [`HELPER_CHECK`] verifies.
 pub const BASE_VERSION: &str = "24.04.5";
 
 /// What the one-time setup installs, from Ubuntu's archive.
@@ -464,10 +463,10 @@ pub fn install_script() -> String {
 }
 
 /// What the engine helper needs of the engine's Linux (`container::snapshot`
-/// bind-mounts `/usr`, starts `/usr/bin/sleep` and runs `chroot`;
-/// `container::egress` runs `ip`, `nsenter` and `nft` in it):
+/// bind-mounts `/` at `/host`, starts `sh` with `sleep` from `PATH` and runs
+/// `chroot`; `container::egress` runs `ip`, `nsenter` and `nft` in it):
 /// setup fails with a clear message instead of every later create doing so.
-pub const HELPER_CHECK: &str = "test -x /usr/bin/sleep && command -v chroot >/dev/null && command -v nft >/dev/null && command -v nsenter >/dev/null && command -v ip >/dev/null || { echo 'the runtime image lacks /usr/bin/sleep, chroot, nft, nsenter or ip (merged /usr layout)' >&2; exit 1; }";
+pub const HELPER_CHECK: &str = "command -v sh >/dev/null && command -v sleep >/dev/null && command -v chroot >/dev/null && command -v nft >/dev/null && command -v nsenter >/dev/null && command -v ip >/dev/null || { echo 'the runtime image lacks sh, sleep, chroot, nft, nsenter or ip' >&2; exit 1; }";
 
 /// The program that is the engine: Docker's daemon on [`GUEST_SOCKET`].
 pub const DOCKERD_SCRIPT: &str = "mkdir -p /run/cua && exec dockerd --host=unix:///run/cua/docker.sock --pidfile=/run/cua/dockerd.pid >>/var/log/dockerd.log 2>&1";
@@ -702,10 +701,36 @@ pub fn reattach() {
     }
 }
 
-/// Serves the engine's pipe from this process until it ends: every
-/// connection is a `socat` in the distribution against Docker's socket.
-/// Another process already serving it is fine.
+/// The command run for each client of the pipe: it speaks to Docker's socket
+/// on its stdin and stdout (a `socat` in the WSL distribution, or an `ssh`
+/// into the Hyper-V VM, [`super::hyperv`]).
+pub type Dial = Arc<dyn Fn() -> tokio::process::Command + Send + Sync>;
+
+/// [`serve_pipe_with`] for this home's WSL distribution.
 pub fn serve_pipe() -> Result<()> {
+    serve_pipe_with(wsl_dial(distro()))
+}
+
+/// Every client of the pipe is a `socat` in `distro` against Docker's socket.
+pub fn wsl_dial(distro: String) -> Dial {
+    Arc::new(move || {
+        let mut c = tokio::process::Command::new("wsl.exe");
+        c.args(exec_args(
+            &distro,
+            &["socat", "-", &format!("UNIX-CONNECT:{GUEST_SOCKET}")],
+        ));
+        c.env("WSL_UTF8", "1");
+        #[cfg(windows)]
+        c.creation_flags(CREATE_NO_WINDOW);
+        c
+    })
+}
+
+/// Serves the engine's pipe from this process until it ends: every
+/// connection runs `dial`'s command against Docker's socket. Another process
+/// already serving it is fine.
+#[cfg_attr(not(windows), allow(unused_variables))]
+pub fn serve_pipe_with(dial: Dial) -> Result<()> {
     #[cfg(windows)]
     {
         use tokio::net::windows::named_pipe::ServerOptions;
@@ -728,7 +753,6 @@ pub fn serve_pipe() -> Result<()> {
                 )));
             }
         };
-        let distro = distro();
         *slot = Some(tokio::spawn(async move {
             let mut server = first;
             loop {
@@ -746,7 +770,7 @@ pub fn serve_pipe() -> Result<()> {
                         break;
                     }
                 };
-                tokio::spawn(bridge(client, distro.clone()));
+                tokio::spawn(bridge(client, dial()));
             }
         }));
         Ok(())
@@ -768,12 +792,14 @@ const MAX_BRIDGES: usize = 96;
 /// How long a bridge lets Docker finish its reply after the client went away (a
 /// named pipe has no half-close, so a client that left wants nothing more; the
 /// daemon opens ten of these a second, and each lives this long).
-#[cfg(windows)]
 const CLOSE_GRACE: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// One client of the pipe to Docker's socket.
 #[cfg(windows)]
-async fn bridge(client: tokio::net::windows::named_pipe::NamedPipeServer, distro: String) {
+async fn bridge(
+    client: tokio::net::windows::named_pipe::NamedPipeServer,
+    command: tokio::process::Command,
+) {
     static LIMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_BRIDGES);
     let Ok(Ok(_slot)) =
         tokio::time::timeout(std::time::Duration::from_secs(10), LIMIT.acquire()).await
@@ -781,14 +807,7 @@ async fn bridge(client: tokio::net::windows::named_pipe::NamedPipeServer, distro
         tracing::warn!("the Linux runtime's pipe has {MAX_BRIDGES} connections open; refusing one");
         return;
     };
-    let mut c = tokio::process::Command::new("wsl.exe");
-    c.args(exec_args(
-        &distro,
-        &["socat", "-", &format!("UNIX-CONNECT:{GUEST_SOCKET}")],
-    ))
-    .env("WSL_UTF8", "1")
-    .creation_flags(CREATE_NO_WINDOW);
-    bridge_with(client, c).await;
+    bridge_with(client, command).await;
 }
 
 /// Runs `command` (it speaks to Docker's socket on its stdin and stdout) for
@@ -796,8 +815,7 @@ async fn bridge(client: tokio::net::windows::named_pipe::NamedPipeServer, distro
 /// the end of its stdin on to the program in the distribution, so a client that
 /// went away must not leave it running: that leaked one `wsl.exe` per
 /// connection.
-#[cfg(windows)]
-async fn bridge_with<C>(client: C, mut command: tokio::process::Command)
+pub(crate) async fn bridge_with<C>(client: C, mut command: tokio::process::Command)
 where
     C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin,
 {
@@ -1022,15 +1040,16 @@ mod tests {
         assert!(marker_in(tmp.path()).exists());
     }
 
-    /// The engine helper (`container::snapshot`) bind-mounts the engine's `/usr` and
-    /// starts `/usr/bin/sleep`: an Alpine engine had no such file and every
-    /// Space that needed the helper failed with "stat /usr/bin/sleep".
+    /// The engine helper (`container::snapshot`) resolves `sh`, `sleep` and
+    /// `chroot` on `PATH` through `/host`, and `container::egress` runs `nft`,
+    /// `nsenter` and `ip` inside it.
     #[test]
     fn the_engine_linux_has_what_the_helper_runs() {
         let s = install_script();
         assert!(s.contains(HELPER_CHECK), "{s}");
         assert!(
-            HELPER_CHECK.contains("/usr/bin/sleep")
+            HELPER_CHECK.contains("command -v sh ")
+                && HELPER_CHECK.contains("command -v sleep ")
                 && HELPER_CHECK.contains("command -v chroot ")
                 && HELPER_CHECK.contains("nft")
                 && HELPER_CHECK.contains("nsenter")
@@ -1043,10 +1062,13 @@ mod tests {
             rootfs_pin().url.contains("ubuntu-base"),
             "an Ubuntu rootfs, like the Mac's runtime"
         );
-        let helper = include_str!("container/snapshot.rs");
+        let helper = include_str!("container/snapshot.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
         assert!(
-            helper.contains("/usr/bin/sleep"),
-            "the helper's entrypoint this check is for"
+            helper.contains("sleep 3600") && !helper.contains("\"/usr/bin/sleep\""),
+            "the helper must resolve sleep on PATH instead of hardcoding /usr/bin/sleep"
         );
     }
 

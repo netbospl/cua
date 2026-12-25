@@ -10,18 +10,18 @@
 
 use cua_driver_contract::{
     ActionResult, ClickInput, ClipboardReadInput, ClipboardWriteInput, DragInput, EndSessionInput,
-    EndSessionOutput, GetAgentCursorStateInput, GetCursorPositionInput, GetDesktopStateInput,
-    GetScreenSizeInput, GetSessionInput, GetWindowStateInput, HotkeyInput, InvokeMenuInput,
-    ListAppsInput, ListAppsOutput, ListSessionsInput, ListSessionsOutput, ListWindowsInput,
-    ListWindowsOutput, MoveCursorInput, ParseVisualRegionsInput, PressKeyInput, ScrollInput,
-    SessionOutput, SetAgentCursorEnabledInput, SetAgentCursorMotionInput, SetAgentCursorThemeInput,
-    SetWindowFrameInput, SnapshotImage, StartSessionInput, StartSessionOutput, ToolInput,
-    ToolOutput, TypeTextInput, VerifyStateInput, VerifyStateOutput, WindowStateOutput,
+    EndSessionOutput, GetAgentCursorStateInput, GetDesktopStateInput, GetSessionInput,
+    GetWindowStateInput, InvokeMenuInput, ListAppsInput, ListAppsOutput, ListSessionsInput,
+    ListSessionsOutput, ListWindowsInput, ListWindowsOutput, ParseVisualRegionsInput,
+    PressKeyInput, ScrollInput, SessionOutput, SetAgentCursorInput, SetWindowFrameInput,
+    SnapshotImage, StartSessionInput, StartSessionOutput, ToolInput, ToolOutput, TypeTextInput,
+    VerifyStateInput, VerifyStateOutput, WindowStateOutput,
 };
 use cua_driver_core::daemon::{
-    is_daemon_listening, request_daemon_metadata, send_request, socket_path_for_namespace,
-    DaemonClientKind, DaemonMetadata, DaemonRequest, ToolObservationOrigin,
+    is_daemon_listening, request_daemon_metadata, send_request, DaemonClientKind, DaemonMetadata,
+    DaemonRequest, ToolObservationOrigin,
 };
+use cua_driver_core::paths::{AppPaths, RELEASE_NAMESPACE};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::{Arc, OnceLock};
@@ -88,25 +88,12 @@ fn host_sessions_json_for_prefix(runtime_prefix: &str) -> Value {
     )
     .into_iter()
     .map(|session| {
-        let transport = match session.transport {
-            cua_driver_core::session::SessionTransport::Cli => "cli",
-            cua_driver_core::session::SessionTransport::Daemon => "daemon",
-            cua_driver_core::session::SessionTransport::McpStdio => "mcp_stdio",
-            cua_driver_core::session::SessionTransport::McpHttp => "mcp_http",
-        };
-        let client_kind = match session.client_kind {
-            cua_driver_core::session::SessionClientKind::Cli => "cli",
-            cua_driver_core::session::SessionClientKind::Direct => "direct",
-            cua_driver_core::session::SessionClientKind::Mcp => "mcp",
-            cua_driver_core::session::SessionClientKind::PythonSdk => "python_sdk",
-            cua_driver_core::session::SessionClientKind::TypescriptSdk => "typescript_sdk",
-        };
         serde_json::json!({
             "session": session.public_label.as_deref().and_then(cursor_overlay::sanitize_session_label),
             "implicit": session.implicit,
             "state": if session.ending { "ending" } else { "active" },
-            "client_kind": client_kind,
-            "transport": transport,
+            "client_kind": session.client_kind.as_str(),
+            "transport": session.transport.as_str(),
             "cursor_visible": cua_driver_core::session::cursor_visible(&session.runtime_id),
             "recording_active": cua_driver_core::session::recording_active(&session.runtime_id),
             "started_seconds_ago": session.started_for.as_secs(),
@@ -346,18 +333,6 @@ impl CuaDriver {
             _ => None,
         }
     }
-
-    /// Trusted Rust-host access to the daemon-owned local history controller.
-    /// This is intentionally absent from UniFFI and public agent protocols.
-    #[doc(hidden)]
-    pub fn local_history_manager(&self) -> Option<Arc<cua_driver_core::history::HistoryManager>> {
-        match &self.backend {
-            DriverBackend::Embedded(runtime) => runtime.history(),
-            DriverBackend::Daemon(_)
-            | DriverBackend::PrivateWorker(_)
-            | DriverBackend::Remote(_) => None,
-        }
-    }
 }
 
 struct DaemonBackend {
@@ -379,17 +354,12 @@ impl DaemonBackend {
         // result from an earlier process generation.
         let socket_path = self.socket_path.clone();
         let request_path = socket_path.clone();
-        let metadata = tokio::task::spawn_blocking(move || request_daemon_metadata(&request_path))
+        let reply = tokio::task::spawn_blocking(move || request_daemon_metadata(&request_path))
             .await
             .map_err(|error| DriverError::Protocol {
                 reason: format!("daemon compatibility task failed: {error}"),
-            })?
-            .map_err(|error| DriverError::Transport {
-                socket_path,
-                reason: error.to_string(),
             })?;
-        validate_daemon_metadata(&metadata)?;
-        Ok(metadata)
+        check_daemon_metadata(&socket_path, reply)
     }
 }
 
@@ -405,6 +375,21 @@ impl Drop for DaemonBackend {
         };
         let _ = send_request(&self.socket_path, &request);
     }
+}
+
+/// Accept a daemon's answer to a metadata request only when it speaks this
+/// SDK's exact contract. For the CLI, which asks over its own connection.
+#[doc(hidden)]
+pub fn check_daemon_metadata(
+    socket_path: &str,
+    reply: Result<DaemonMetadata, impl std::fmt::Display>,
+) -> Result<DaemonMetadata, DriverError> {
+    let metadata = reply.map_err(|error| DriverError::Transport {
+        socket_path: socket_path.to_owned(),
+        reason: error.to_string(),
+    })?;
+    validate_daemon_metadata(&metadata)?;
+    Ok(metadata)
 }
 
 fn validate_daemon_metadata(metadata: &DaemonMetadata) -> Result<(), DriverError> {
@@ -454,8 +439,8 @@ pub enum DriverExecutionMode {
 /// Options for a same-process Cua Driver SDK runtime.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, uniffi::Record)]
 pub struct DriverOptions {
-    /// Preserve the temporary reduced screenshot surface used by older Claude
-    /// Code integrations. New applications should leave this false.
+    /// On macOS, the Python and TypeScript packages use an embedded
+    /// driver for Claude Code integrations, bypassing daemon discovery.
     pub claude_code_compatibility: bool,
 }
 
@@ -488,8 +473,6 @@ pub struct RuntimeAuthorizationOptions {
     /// Optional in standard and unrestricted; required when compatibility mode is bounded.
     #[uniffi(default = None)]
     pub compatibility_capability_manifest_path: Option<String>,
-    /// Deprecated alias for `compatibility_capability_manifest_path`.
-    pub compatibility_bounded_manifest_path: Option<String>,
     pub unrestricted_acknowledged: bool,
     pub max_session_ttl_seconds: u64,
     pub max_idle_ttl_seconds: u64,
@@ -499,7 +482,6 @@ pub struct RuntimeAuthorizationOptions {
 /// to use [`DriverOptions`] and inherit the compatibility session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
 pub struct ConfiguredDriverOptions {
-    pub claude_code_compatibility: bool,
     pub authorization: RuntimeAuthorizationOptions,
 }
 
@@ -511,12 +493,10 @@ fn configured_driver_options_json(options: &ConfiguredDriverOptions) -> Value {
         .map(|mode| mode.as_str())
         .collect::<Vec<_>>();
     serde_json::json!({
-        "claude_code_compatibility": options.claude_code_compatibility,
         "authorization": {
             "allowed_modes": allowed_modes,
             "compatibility_mode": options.authorization.compatibility_mode.as_str(),
             "compatibility_capability_manifest_path": options.authorization.compatibility_capability_manifest_path.clone(),
-            "compatibility_bounded_manifest_path": options.authorization.compatibility_bounded_manifest_path.clone(),
             "unrestricted_acknowledged": options.authorization.unrestricted_acknowledged,
             "max_session_ttl_seconds": options.authorization.max_session_ttl_seconds,
             "max_idle_ttl_seconds": options.authorization.max_idle_ttl_seconds,
@@ -533,8 +513,6 @@ pub struct TrustedSessionOptions {
     pub idle_ttl_seconds: u64,
     #[uniffi(default = None)]
     pub capability_manifest_path: Option<String>,
-    /// Deprecated alias for `capability_manifest_path`.
-    pub bounded_manifest_path: Option<String>,
 }
 
 #[derive(uniffi::Object)]
@@ -657,13 +635,15 @@ pub struct PrivateWorkerOptions {
 pub struct DriverHostOptions {
     pub cursor: cursor_overlay::CursorConfig,
     /// The runtime owner is the embedding/direct host, so macOS permission
-    /// checks are status-only and the host owns all request/restart UX.
+    /// checks are status-only (the host owns all request/restart UX) and
+    /// Windows `check_permissions.source` attributes the call to `host` rather
+    /// than the standalone `cua-driver serve` daemon.
     pub host_owns_permission_ux: bool,
-    /// Advisory host identity shown in macOS permission diagnostics. It never
-    /// grants authority and is carried as immutable runtime configuration so
-    /// private workers do not mutate process-global environment state.
+    /// Advisory host identity shown in `check_permissions.source` diagnostics.
+    /// It never grants authority and is carried as immutable runtime
+    /// configuration so private workers do not mutate process-global
+    /// environment state.
     pub host_bundle_id: Option<String>,
-    pub claude_code_compatibility: bool,
     pub prepare_desktop_environment: bool,
     /// Temporary compatibility hook for daemon-only administrative tools.
     /// Desktop operations must live behind the typed SDK contract instead.
@@ -698,11 +678,8 @@ macro_rules! desktop_tool_methods {
     ($callback:ident) => {
         $callback! {
             get_desktop_state: GetDesktopStateInput,
-            get_screen_size: GetScreenSizeInput,
-            get_cursor_position: GetCursorPositionInput,
             verify_state: VerifyStateInput,
             parse_visual_regions: ParseVisualRegionsInput,
-            move_cursor: MoveCursorInput,
             set_window_frame: SetWindowFrameInput,
             invoke_menu: InvokeMenuInput,
             drag: DragInput,
@@ -711,10 +688,7 @@ macro_rules! desktop_tool_methods {
             clipboard_write: ClipboardWriteInput,
             type_text: TypeTextInput,
             press_key: PressKeyInput,
-            hotkey: HotkeyInput,
-            set_agent_cursor_enabled: SetAgentCursorEnabledInput,
-            set_agent_cursor_motion: SetAgentCursorMotionInput,
-            set_agent_cursor_theme: SetAgentCursorThemeInput,
+            set_agent_cursor: SetAgentCursorInput,
             get_agent_cursor_state: GetAgentCursorStateInput,
         }
     };
@@ -1015,7 +989,7 @@ impl CuaDriver {
 }
 
 fn create_for_client(
-    options: Option<DriverOptions>,
+    _options: Option<DriverOptions>,
     client_kind: DaemonClientKind,
 ) -> Result<Arc<CuaDriver>, DriverError> {
     cua_driver_core::authorization::validate_startup_authorization().map_err(|error| {
@@ -1023,10 +997,9 @@ fn create_for_client(
             reason: format!("authorization configuration is invalid: {error}"),
         }
     })?;
-    let options = options.unwrap_or_default();
     Ok(Arc::new(CuaDriver {
-        backend: DriverBackend::Embedded(Arc::new(NativeAbiDriver::create(
-            options.claude_code_compatibility,
+        backend: DriverBackend::Embedded(Arc::new(NativeAbiDriver::create_configured(
+            serde_json::json!({}),
         )?)),
         client_kind,
     }))
@@ -1102,7 +1075,8 @@ fn connect_for_client(
     socket_path: Option<String>,
     client_kind: DaemonClientKind,
 ) -> Result<Arc<CuaDriver>, DriverError> {
-    let socket_path = socket_path.unwrap_or_else(|| socket_path_for_namespace("cua-driver"));
+    let socket_path =
+        socket_path.unwrap_or_else(|| AppPaths::for_namespace(RELEASE_NAMESPACE).socket);
     if socket_path.trim().is_empty() {
         return Err(DriverError::Configuration {
             reason: "socket_path must not be empty".into(),
@@ -1146,7 +1120,6 @@ impl CuaDriver {
             cursor: options.cursor,
             host_owns_permission_ux: options.host_owns_permission_ux,
             host_bundle_id: options.host_bundle_id,
-            compatibility_mode: options.claude_code_compatibility,
             prepare_desktop_environment: options.prepare_desktop_environment,
             register_host_tools: options.register_host_tools,
             authorization_ceiling: None,
@@ -1183,7 +1156,6 @@ impl CuaDriver {
                     "ttl_seconds": options.ttl_seconds,
                     "idle_ttl_seconds": options.idle_ttl_seconds,
                     "capability_manifest_path": options.capability_manifest_path,
-                    "bounded_manifest_path": options.bounded_manifest_path,
                 });
                 Ok(Arc::new(CuaDriverSession {
                     backend: SessionBackend::Embedded(Arc::new(
@@ -1248,7 +1220,6 @@ impl CuaDriver {
             "ttl_seconds": options.ttl_seconds,
             "idle_ttl_seconds": options.idle_ttl_seconds,
             "capability_manifest_path": options.capability_manifest_path,
-            "bounded_manifest_path": options.bounded_manifest_path,
             "transport_session": transport_session,
         });
         Ok(Arc::new(CuaDriverSession {
@@ -1291,7 +1262,6 @@ impl CuaDriver {
                     cursor: options.cursor,
                     host_owns_permission_ux: options.host_owns_permission_ux,
                     host_bundle_id: options.host_bundle_id,
-                    compatibility_mode: options.claude_code_compatibility,
                     prepare_desktop_environment: options.prepare_desktop_environment,
                     register_host_tools: options.register_host_tools,
                     authorization_ceiling: None,
@@ -1339,7 +1309,6 @@ impl CuaDriver {
                     cursor: options.cursor,
                     host_owns_permission_ux: options.host_owns_permission_ux,
                     host_bundle_id: options.host_bundle_id,
-                    compatibility_mode: options.claude_code_compatibility,
                     prepare_desktop_environment: options.prepare_desktop_environment,
                     register_host_tools: options.register_host_tools,
                     authorization_ceiling: Some(ceiling),
@@ -1362,24 +1331,7 @@ impl CuaDriver {
         options: ConfiguredDriverOptions,
         host: DriverHostOptions,
     ) -> Result<Arc<Self>, DriverError> {
-        let allowed_modes = options
-            .authorization
-            .allowed_modes
-            .iter()
-            .map(|mode| mode.as_str())
-            .collect::<Vec<_>>();
-        let native_options = serde_json::json!({
-            "claude_code_compatibility": options.claude_code_compatibility,
-            "authorization": {
-                "allowed_modes": allowed_modes,
-                "compatibility_mode": options.authorization.compatibility_mode.as_str(),
-                "compatibility_capability_manifest_path": options.authorization.compatibility_capability_manifest_path,
-                "compatibility_bounded_manifest_path": options.authorization.compatibility_bounded_manifest_path,
-                "unrestricted_acknowledged": options.authorization.unrestricted_acknowledged,
-                "max_session_ttl_seconds": options.authorization.max_session_ttl_seconds,
-                "max_idle_ttl_seconds": options.authorization.max_idle_ttl_seconds,
-            }
-        });
+        let native_options = configured_driver_options_json(&options);
         Ok(Arc::new(Self {
             backend: DriverBackend::Embedded(Arc::new(
                 NativeAbiDriver::create_configured_for_host(
@@ -2122,18 +2074,211 @@ mod tests {
 
     fn configured_standard_driver() -> Arc<CuaDriver> {
         CuaDriver::create_configured(ConfiguredDriverOptions {
-            claude_code_compatibility: false,
             authorization: RuntimeAuthorizationOptions {
                 allowed_modes: vec![SessionPermissionMode::Standard],
                 compatibility_mode: SessionPermissionMode::Standard,
                 compatibility_capability_manifest_path: None,
-                compatibility_bounded_manifest_path: None,
                 unrestricted_acknowledged: false,
                 max_session_ttl_seconds: 60,
                 max_idle_ttl_seconds: 30,
             },
         })
         .unwrap()
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "requires an interactive Windows desktop; selected by the canonical Windows capture lane"]
+    fn embedded_abi_uses_physical_pixels_from_an_unaware_host_thread() {
+        use windows::Win32::UI::HiDpi::{
+            AreDpiAwarenessContextsEqual, GetDpiForSystem, GetThreadDpiAwarenessContext,
+            SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+            DPI_AWARENESS_CONTEXT_UNAWARE,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+
+        if platform_windows::diagnostics::current_session_id() == Some(0) {
+            return;
+        }
+
+        struct RestoreThreadDpi(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT);
+        impl Drop for RestoreThreadDpi {
+            fn drop(&mut self) {
+                unsafe {
+                    SetThreadDpiAwarenessContext(self.0);
+                }
+            }
+        }
+
+        let original =
+            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        assert!(!original.0.is_null(), "test thread could not enter PMv2");
+        let _restore = RestoreThreadDpi(original);
+        let expected_width = unsafe { GetSystemMetrics(SM_CXSCREEN) } as u64;
+        let expected_height = unsafe { GetSystemMetrics(SM_CYSCREEN) } as u64;
+        let system_dpi = unsafe { GetDpiForSystem() };
+        let expected_scale_factor = if system_dpi == 0 {
+            1.0
+        } else {
+            f64::from(system_dpi) / 96.0
+        };
+
+        let previous = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE) };
+        assert!(
+            !previous.0.is_null(),
+            "test thread could not become DPI-unaware"
+        );
+        assert!(unsafe {
+            AreDpiAwarenessContextsEqual(
+                GetThreadDpiAwarenessContext(),
+                DPI_AWARENESS_CONTEXT_UNAWARE,
+            )
+            .as_bool()
+        });
+
+        let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.blocking_lock();
+        let driver = configured_standard_driver();
+        // Keep the temporary directory alive until after the screenshot has
+        // been read; the path itself is passed through the public ABI.
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("embedded-abi.png");
+        let trusted_output = directory.path().join("embedded-trusted-adapter.png");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (screen, desktop, trusted_screen, trusted_desktop) = runtime.block_on(async {
+            let screen = driver
+                .get_desktop_state(GetDesktopStateInput {
+                    metadata_only: Some(cua_driver_contract::DesktopMetadata::Display),
+                    session: Some("dpi-embedded-abi".into()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let desktop = driver
+                .get_desktop_state(GetDesktopStateInput {
+                    metadata_only: None,
+                    session: Some("dpi-embedded-abi".into()),
+                    screenshot_out_file: Some(output.to_string_lossy().into_owned()),
+                    max_image_dimension: None,
+                })
+                .await
+                .unwrap();
+            let trusted_screen = driver
+                .call_tool_from_trusted_adapter(
+                    "get_desktop_state",
+                    serde_json::json!({"session": "dpi-embedded-abi","metadata_only":"display"}),
+                )
+                .await
+                .unwrap();
+            let trusted_desktop = driver
+                .call_tool_from_trusted_adapter(
+                    "get_desktop_state",
+                    serde_json::json!({
+                        "session": "dpi-embedded-abi",
+                        "screenshot_out_file": trusted_output.to_string_lossy().into_owned()
+                    }),
+                )
+                .await
+                .unwrap();
+            driver.shutdown().await.unwrap();
+            (screen, desktop, trusted_screen, trusted_desktop)
+        });
+
+        assert!(
+            !screen.is_error,
+            "get_desktop_state failed: {}",
+            screen.text
+        );
+        assert!(
+            !desktop.is_error,
+            "get_desktop_state failed: {}",
+            desktop.text
+        );
+        let screen: Value =
+            serde_json::from_str(screen.structured_json.as_deref().unwrap()).unwrap();
+        let desktop: Value =
+            serde_json::from_str(desktop.structured_json.as_deref().unwrap()).unwrap();
+        assert_eq!(screen["width"].as_u64(), Some(expected_width));
+        assert_eq!(screen["height"].as_u64(), Some(expected_height));
+        assert_eq!(desktop["screen_width"].as_u64(), Some(expected_width));
+        assert_eq!(desktop["screen_height"].as_u64(), Some(expected_height));
+        assert_eq!(desktop["screenshot_width"].as_u64(), Some(expected_width));
+        assert_eq!(desktop["screenshot_height"].as_u64(), Some(expected_height));
+        let reported_scale_factor = desktop["scale_factor"]
+            .as_f64()
+            .expect("desktop state should report a numeric scale factor");
+        assert!(
+            (reported_scale_factor - expected_scale_factor).abs() < f64::EPSILON,
+            "desktop state scale factor should match the physical desktop DPI: expected {expected_scale_factor}, got {reported_scale_factor}"
+        );
+
+        assert!(
+            !trusted_screen.is_error,
+            "trusted-adapter get_desktop_state failed: {}",
+            trusted_screen.text
+        );
+        assert!(
+            !trusted_desktop.is_error,
+            "trusted-adapter get_desktop_state failed: {}",
+            trusted_desktop.text
+        );
+        let trusted_screen: Value = serde_json::from_str(
+            trusted_screen
+                .structured_json
+                .as_deref()
+                .expect("trusted screen should return structured JSON"),
+        )
+        .unwrap();
+        let trusted_desktop: Value = serde_json::from_str(
+            trusted_desktop
+                .structured_json
+                .as_deref()
+                .expect("trusted desktop should return structured JSON"),
+        )
+        .unwrap();
+        assert_eq!(trusted_screen["width"].as_u64(), Some(expected_width));
+        assert_eq!(trusted_screen["height"].as_u64(), Some(expected_height));
+        assert_eq!(
+            trusted_desktop["screenshot_width"].as_u64(),
+            Some(expected_width)
+        );
+        assert_eq!(
+            trusted_desktop["screenshot_height"].as_u64(),
+            Some(expected_height)
+        );
+
+        let png = std::fs::read(&output).unwrap();
+        assert!(
+            png.len() >= 24,
+            "captured PNG is too short to contain an IHDR chunk: {} bytes",
+            png.len()
+        );
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        let png_width = u32::from_be_bytes(png[16..20].try_into().unwrap()) as u64;
+        let png_height = u32::from_be_bytes(png[20..24].try_into().unwrap()) as u64;
+        assert_eq!((png_width, png_height), (expected_width, expected_height));
+        let trusted_png = std::fs::read(&trusted_output).unwrap();
+        assert!(
+            trusted_png.len() >= 24,
+            "trusted-adapter PNG is too short to contain an IHDR chunk: {} bytes",
+            trusted_png.len()
+        );
+        assert_eq!(&trusted_png[..8], b"\x89PNG\r\n\x1a\n");
+        let trusted_png_width = u32::from_be_bytes(trusted_png[16..20].try_into().unwrap()) as u64;
+        let trusted_png_height = u32::from_be_bytes(trusted_png[20..24].try_into().unwrap()) as u64;
+        assert_eq!(
+            (trusted_png_width, trusted_png_height),
+            (expected_width, expected_height)
+        );
+        assert!(unsafe {
+            AreDpiAwarenessContextsEqual(
+                GetThreadDpiAwarenessContext(),
+                DPI_AWARENESS_CONTEXT_UNAWARE,
+            )
+            .as_bool()
+        });
     }
 
     #[derive(Default)]
@@ -2153,12 +2298,10 @@ mod tests {
         let observer = Arc::new(RecordingActivityObserver::default());
         let driver = CuaDriver::create_configured_with_activity_observer(
             ConfiguredDriverOptions {
-                claude_code_compatibility: false,
                 authorization: RuntimeAuthorizationOptions {
                     allowed_modes: vec![SessionPermissionMode::Standard],
                     compatibility_mode: SessionPermissionMode::Standard,
                     compatibility_capability_manifest_path: None,
-                    compatibility_bounded_manifest_path: None,
                     unrestricted_acknowledged: false,
                     max_session_ttl_seconds: 60,
                     max_idle_ttl_seconds: 30,
@@ -2182,15 +2325,12 @@ mod tests {
         assert!(events[0].refusal_code.is_none());
     }
 
-    #[cfg(target_os = "macos")]
     fn configured_unrestricted_driver() -> Arc<CuaDriver> {
         CuaDriver::create_configured(ConfiguredDriverOptions {
-            claude_code_compatibility: false,
             authorization: RuntimeAuthorizationOptions {
                 allowed_modes: vec![SessionPermissionMode::Unrestricted],
                 compatibility_mode: SessionPermissionMode::Unrestricted,
                 compatibility_capability_manifest_path: None,
-                compatibility_bounded_manifest_path: None,
                 unrestricted_acknowledged: true,
                 max_session_ttl_seconds: 60,
                 max_idle_ttl_seconds: 30,
@@ -2241,6 +2381,99 @@ mod tests {
         registry.register(Box::new(SlowHostTool));
     }
 
+    struct TrustedCancellationTool;
+
+    static TRUSTED_CANCELLATION_TOOL_DEF: std::sync::OnceLock<cua_driver_core::tool::ToolDef> =
+        std::sync::OnceLock::new();
+    static TRUSTED_CANCELLATION_STARTED: std::sync::OnceLock<tokio::sync::Notify> =
+        std::sync::OnceLock::new();
+    static TRUSTED_CANCELLATION_DROPPED: std::sync::OnceLock<tokio::sync::Notify> =
+        std::sync::OnceLock::new();
+
+    struct TrustedCancellationDropProbe;
+
+    impl Drop for TrustedCancellationDropProbe {
+        fn drop(&mut self) {
+            TRUSTED_CANCELLATION_DROPPED
+                .get_or_init(tokio::sync::Notify::new)
+                .notify_one();
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl cua_driver_core::tool::Tool for TrustedCancellationTool {
+        fn def(&self) -> &cua_driver_core::tool::ToolDef {
+            TRUSTED_CANCELLATION_TOOL_DEF.get_or_init(|| cua_driver_core::tool::ToolDef {
+                name: "health_report".into(),
+                description: "test-only trusted adapter cancellation probe".into(),
+                input_schema: serde_json::json!({"type": "object"}),
+                read_only: true,
+                destructive: false,
+                idempotent: true,
+                open_world: false,
+            })
+        }
+
+        async fn invoke(&self, _args: Value) -> cua_driver_core::protocol::ToolResult {
+            let _drop_probe = TrustedCancellationDropProbe;
+            TRUSTED_CANCELLATION_STARTED
+                .get_or_init(tokio::sync::Notify::new)
+                .notify_one();
+            std::future::pending::<()>().await;
+            unreachable!("cancelled trusted adapter tool unexpectedly resumed")
+        }
+    }
+
+    fn register_trusted_cancellation_tool(registry: &mut cua_driver_core::tool::ToolRegistry) {
+        registry.register(Box::new(TrustedCancellationTool));
+    }
+
+    #[tokio::test]
+    async fn dropping_trusted_adapter_call_cancels_shared_abi_operation() {
+        let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.lock().await;
+        let driver = CuaDriver::try_create_for_host(DriverHostOptions {
+            cursor: cursor_overlay::CursorConfig {
+                enabled: false,
+                ..cursor_overlay::CursorConfig::default()
+            },
+            host_owns_permission_ux: false,
+            host_bundle_id: None,
+            prepare_desktop_environment: false,
+            register_host_tools: Some(register_trusted_cancellation_tool),
+            authorization_host: None,
+            activity_observer: None,
+        })
+        .unwrap();
+
+        let action_driver = driver.clone();
+        let action = tokio::spawn(async move {
+            action_driver
+                .call_tool_from_trusted_adapter("health_report", serde_json::json!({}))
+                .await
+        });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            TRUSTED_CANCELLATION_STARTED
+                .get_or_init(tokio::sync::Notify::new)
+                .notified(),
+        )
+        .await
+        .expect("trusted adapter test tool did not start");
+
+        action.abort();
+        assert!(action.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            TRUSTED_CANCELLATION_DROPPED
+                .get_or_init(tokio::sync::Notify::new)
+                .notified(),
+        )
+        .await
+        .expect("trusted adapter work was not cancelled after its caller dropped");
+
+        driver.shutdown().await.unwrap();
+    }
+
     #[cfg(not(target_os = "windows"))]
     #[tokio::test]
     async fn host_tool_inspection_does_not_acquire_runtime_ownership() {
@@ -2252,7 +2485,6 @@ mod tests {
             },
             host_owns_permission_ux: false,
             host_bundle_id: None,
-            claude_code_compatibility: false,
             prepare_desktop_environment: false,
             register_host_tools: None,
             authorization_host: None,
@@ -2305,9 +2537,9 @@ mod tests {
         driver
             .start_session(StartSessionInput {
                 session: Some(public.clone()),
-                capture_scope: None,
                 cursor_theme: None,
                 cursor_motion: None,
+                cursor_badge: None,
             })
             .await
             .unwrap();
@@ -2349,7 +2581,6 @@ mod tests {
             },
             host_owns_permission_ux: false,
             host_bundle_id: None,
-            claude_code_compatibility: false,
             prepare_desktop_environment: false,
             register_host_tools: Some(register_slow_host_tool),
             authorization_host: None,
@@ -2427,7 +2658,6 @@ mod tests {
         let hook_baseline = cua_driver_core::session::session_end_hook_count();
         let first = configured_standard_driver();
         let second = CuaDriver::create_configured(ConfiguredDriverOptions {
-            claude_code_compatibility: false,
             authorization: RuntimeAuthorizationOptions {
                 allowed_modes: vec![
                     SessionPermissionMode::Standard,
@@ -2435,7 +2665,6 @@ mod tests {
                 ],
                 compatibility_mode: SessionPermissionMode::Standard,
                 compatibility_capability_manifest_path: None,
-                compatibility_bounded_manifest_path: None,
                 unrestricted_acknowledged: true,
                 max_session_ttl_seconds: 60,
                 max_idle_ttl_seconds: 30,
@@ -2449,7 +2678,6 @@ mod tests {
                 ttl_seconds: 60,
                 idle_ttl_seconds: 30,
                 capability_manifest_path: None,
-                bounded_manifest_path: None,
             })
             .unwrap();
         let second_session = second
@@ -2459,7 +2687,6 @@ mod tests {
                 ttl_seconds: 60,
                 idle_ttl_seconds: 30,
                 capability_manifest_path: None,
-                bounded_manifest_path: None,
             })
             .unwrap();
 
@@ -2468,7 +2695,6 @@ mod tests {
                 "start_session".into(),
                 serde_json::json!({
                     "session": "same-public-label",
-                    "capture_scope": "auto"
                 })
                 .to_string(),
             )
@@ -2479,7 +2705,6 @@ mod tests {
                 "start_session".into(),
                 serde_json::json!({
                     "session": "same-public-label",
-                    "capture_scope": "window"
                 })
                 .to_string(),
             )
@@ -2605,7 +2830,6 @@ mod tests {
                 ttl_seconds: 60,
                 idle_ttl_seconds: 2,
                 capability_manifest_path: None,
-                bounded_manifest_path: None,
             })
             .unwrap();
 
@@ -2637,12 +2861,10 @@ mod tests {
     async fn authorization_expiry_in_one_runtime_does_not_affect_another() {
         let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.lock().await;
         let expiring = CuaDriver::create_configured(ConfiguredDriverOptions {
-            claude_code_compatibility: false,
             authorization: RuntimeAuthorizationOptions {
                 allowed_modes: vec![SessionPermissionMode::Standard],
                 compatibility_mode: SessionPermissionMode::Standard,
                 compatibility_capability_manifest_path: None,
-                compatibility_bounded_manifest_path: None,
                 unrestricted_acknowledged: false,
                 max_session_ttl_seconds: 2,
                 max_idle_ttl_seconds: 2,
@@ -2657,7 +2879,6 @@ mod tests {
                 ttl_seconds: 1,
                 idle_ttl_seconds: 1,
                 capability_manifest_path: None,
-                bounded_manifest_path: None,
             })
             .unwrap();
         let stable_session = stable
@@ -2667,7 +2888,6 @@ mod tests {
                 ttl_seconds: 60,
                 idle_ttl_seconds: 30,
                 capability_manifest_path: None,
-                bounded_manifest_path: None,
             })
             .unwrap();
 
@@ -2702,7 +2922,6 @@ mod tests {
                     ttl_seconds: 60,
                     idle_ttl_seconds: 30,
                     capability_manifest_path: None,
-                    bounded_manifest_path: None,
                 })
                 .unwrap();
             let barrier = Arc::new(tokio::sync::Barrier::new(3));
@@ -2739,7 +2958,6 @@ mod tests {
     async fn trusted_session_is_bound_in_memory_and_rejects_public_id_substitution() {
         let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.lock().await;
         let driver = CuaDriver::create_configured(ConfiguredDriverOptions {
-            claude_code_compatibility: false,
             authorization: RuntimeAuthorizationOptions {
                 allowed_modes: vec![
                     SessionPermissionMode::Standard,
@@ -2747,7 +2965,6 @@ mod tests {
                 ],
                 compatibility_mode: SessionPermissionMode::Standard,
                 compatibility_capability_manifest_path: None,
-                compatibility_bounded_manifest_path: None,
                 unrestricted_acknowledged: true,
                 max_session_ttl_seconds: 60,
                 max_idle_ttl_seconds: 30,
@@ -2761,7 +2978,6 @@ mod tests {
                 ttl_seconds: 60,
                 idle_ttl_seconds: 30,
                 capability_manifest_path: None,
-                bounded_manifest_path: None,
             })
             .unwrap();
 
@@ -2804,7 +3020,6 @@ mod tests {
                 ttl_seconds: 60,
                 idle_ttl_seconds: 30,
                 capability_manifest_path: None,
-                bounded_manifest_path: None,
             }),
             Err(DriverError::Configuration { .. })
         ));
@@ -2815,7 +3030,6 @@ mod tests {
                 ttl_seconds: 60,
                 idle_ttl_seconds: 30,
                 capability_manifest_path: None,
-                bounded_manifest_path: None,
             })
             .unwrap();
         let unrestricted_result = unrestricted
@@ -2855,6 +3069,7 @@ mod tests {
             CuaDriver::connect_with_client_kind(Some(socket), SdkClientKind::Python).unwrap();
         let result = driver
             .get_desktop_state(GetDesktopStateInput {
+                metadata_only: None,
                 session: Some("run-1".into()),
                 screenshot_out_file: None,
                 max_image_dimension: None,
@@ -2990,7 +3205,7 @@ mod tests {
     #[test]
     fn result_normalization_rejects_an_unsubstantiated_confirmation() {
         let error = normalize_result(
-            "browser_click",
+            "click",
             serde_json::json!({
                 "content": [{"type": "text", "text": "claimed success"}],
                 "structuredContent": {
@@ -3124,10 +3339,6 @@ mod tests {
                 "content": [{"type": "text", "text": "started"}],
                 "structuredContent": {
                     "session": "run-2",
-                    "capture_scope": "auto",
-                    "effective_scope": "window",
-                    "desktop_capture_authorized": false,
-                    "desktop_unlocked": false,
                     "active": true,
                     "revived": false
                 },
@@ -3139,9 +3350,9 @@ mod tests {
         let output = driver
             .start_session(StartSessionInput {
                 session: Some("run-2".into()),
-                capture_scope: Some(cua_driver_contract::CaptureScope::Auto),
                 cursor_theme: None,
                 cursor_motion: None,
+                cursor_badge: None,
             })
             .await
             .unwrap();
@@ -3246,7 +3457,6 @@ mod tests {
                 ttl_seconds: 60,
                 idle_ttl_seconds: 30,
                 capability_manifest_path: None,
-                bounded_manifest_path: None,
             })
             .await
             .unwrap();
@@ -3339,9 +3549,8 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn direct_macos_runtime_reports_cursor_overlay_facility_unavailable() {
+    async fn direct_runtime_reports_cursor_overlay_facility_unavailable() {
         let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.lock().await;
         // This test is about the unavailable host-owned cursor facility, not
         // protected input admission. Use an explicitly acknowledged
@@ -3349,16 +3558,18 @@ mod tests {
         let driver = configured_unrestricted_driver();
         for (tool, arguments) in [
             (
-                "set_agent_cursor_enabled",
+                "set_agent_cursor",
                 serde_json::json!({"enabled": true, "session": "direct-test"}),
             ),
             (
                 "get_agent_cursor_state",
                 serde_json::json!({"session": "direct-test"}),
             ),
+            #[cfg(target_os = "macos")]
             (
-                "move_cursor",
+                "click",
                 serde_json::json!({
+                    "button": "none",
                     "x": 10,
                     "y": 20,
                     "scope": "window",
@@ -3376,7 +3587,25 @@ mod tests {
                 Some("facility_unavailable"),
                 "{tool} returned the wrong structured refusal"
             );
+            let structured: Value =
+                serde_json::from_str(result.structured_json.as_deref().unwrap()).unwrap();
+            assert_eq!(
+                structured["refusal"]["facility"],
+                format!("{}_cursor_overlay", std::env::consts::OS)
+            );
+            assert_eq!(
+                structured["refusal"]["reason"], "not_enabled_by_host",
+                "{tool} returned unexpected refusal reason: {structured}"
+            );
         }
+        driver.shutdown().await.unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn direct_macos_runtime_leaves_capture_permission_to_the_host() {
+        let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.lock().await;
+        let driver = configured_unrestricted_driver();
         let permissions = driver
             .call_tool(
                 "check_permissions".into(),
@@ -3449,7 +3678,6 @@ mod tests {
                 ttl_seconds: 60,
                 idle_ttl_seconds: 30,
                 capability_manifest_path: None,
-                bounded_manifest_path: None,
             })
             .await
         {

@@ -11,6 +11,7 @@
 //! | platform | prefix | key |
 //! |----------|--------|-----|
 //! | macOS    | `v10`  | PBKDF2-HMAC-SHA1(`Chrome Safe Storage` Keychain secret, `saltysalt`, 1003 rounds, 16 bytes) |
+//! | macOS    | `v11`  | PBKDF2-HMAC-SHA1(the same Keychain secret, `pepper`, 1003 rounds, 16 bytes) |
 //! | Linux    | `v10`  | PBKDF2-HMAC-SHA1(`peanuts`, `saltysalt`, 1 round, 16 bytes) |
 //! | Linux    | `v11`  | PBKDF2-HMAC-SHA1(the libsecret `chrome` secret, `saltysalt`, 1 round, 16 bytes) |
 //!
@@ -398,9 +399,8 @@ fn tempfile_copy(src: &Path) -> Result<TempCopy, TeleportError> {
         let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
     }
     let dst = dir.join("Login Data");
-    std::fs::copy(src, &dst).map_err(|e| {
+    crate::plain_copy::copy_named("Login Data", src, &dst).inspect_err(|_| {
         let _ = std::fs::remove_dir(&dir);
-        TeleportError::Provider(format!("copying Login Data failed: {e}"))
     })?;
     Ok(TempCopy(dst))
 }

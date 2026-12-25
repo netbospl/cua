@@ -6,7 +6,8 @@
 //! Chromium-family apps (Arc, VS Code, Electron shells) ship their web-content
 //! AX tree OFF and only build it once an assistive client asks for it. The
 //! walker flips `AXManualAccessibility` (falling back to
-//! `AXEnhancedUserInterface` only when the modern attribute is unsupported —
+//! `AXEnhancedUserInterface` only when the modern attribute is unsupported and
+//! the app is Chromium or Electron —
 //! see [`super::bindings::enable_chromium_accessibility`]) and waits for the
 //! asynchronously-built tree to appear before it is read.
 //!
@@ -22,11 +23,9 @@ use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use core_foundation::base::{CFRelease, CFTypeRef};
-
 use super::bindings::{
     copy_children, copy_element_attr, copy_string_attr, element_at_screen_position,
-    element_screen_rect, enable_chromium_accessibility, AXUIElementRef, AccessibilityOptIn,
+    element_screen_rect, enable_chromium_accessibility, AXUIElementRef, AccessibilityOptIn, Ax,
 };
 
 const CHROMIUM_SETTLE_MAX_SECONDS: f64 = 0.5;
@@ -35,6 +34,10 @@ const MATERIALIZE_TIMEOUT_SECONDS: f64 = 4.0;
 const MATERIALIZE_POLL_SECONDS: f64 = 0.1;
 const MATERIALIZE_MAX_ATTEMPTS: u32 = 3;
 const MATERIALIZE_RETRY_BACKOFF_SECONDS: f64 = 30.0;
+// Chrome reports the opt-in as refused, yet turns its web tree on once two
+// seconds pass with no further request, and every request restarts that
+// countdown. The backoff has to outlast it.
+const REFUSED_RETRY_BACKOFF_SECONDS: f64 = 3.0;
 const RUN_LOOP_PUMPS_PER_POLL: u32 = 4;
 const WEB_AREA_ROLE: &str = "AXWebArea";
 const MENU_BAR_ROLE: &str = "AXMenuBar";
@@ -53,8 +56,15 @@ enum WebContent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Wait {
     Complete,
+    /// Not Chromium or Electron: nothing was enabled and there is no web
+    /// content to wait for or flush.
+    NotNeeded,
     TimedOut {
         attempts: u32,
+        attempted_at: Instant,
+    },
+    Refused {
+        prior_timeouts: u32,
         attempted_at: Instant,
     },
 }
@@ -68,12 +78,30 @@ struct ProcessEnablement {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Attempt {
     Skip,
-    Run { prior_timeouts: u32 },
+    Run {
+        prior_timeouts: u32,
+    },
+    /// A timed-out process that is not due a blocking wait: look for its web
+    /// content once without waiting, and ask for it again when `reassert`.
+    /// A fresh Chrome can take over a minute to build its page tree (#7698),
+    /// so running out of blocking waits must not stop the driver noticing it.
+    Check {
+        reassert: bool,
+    },
+}
+
+/// Chromium, Electron or WebView2: a Chromium-family name or bundle id, or an
+/// app bundle that carries Electron or WebView2.
+fn is_chromium_family(pid: i32) -> bool {
+    crate::browser::platform::is_chromium(
+        &crate::apps::get_app_name_for_pid(pid).unwrap_or_default(),
+        &crate::apps::bundle_id_for_pid(pid).unwrap_or_default(),
+    ) || crate::apps::bundles_chromium_runtime(pid)
 }
 
 /// Kernel start time of a process: `(pbi_start_tvsec, pbi_start_tvusec)`.
 /// `None` when the process is gone or proc info is unreadable.
-fn process_start_stamp(pid: i32) -> Option<ProcessStartStamp> {
+pub fn process_start_stamp(pid: i32) -> Option<ProcessStartStamp> {
     // SAFETY: proc_pidinfo writes at most `size` bytes into `info` and returns
     // the number of bytes filled (<= size) or <= 0 on failure.
     unsafe {
@@ -108,22 +136,45 @@ fn next_attempt(
     if cached.stamp != observed {
         return fresh;
     }
-    match cached.wait {
-        Wait::Complete => Attempt::Skip,
+    let (timeouts, attempted_at, backoff_seconds) = match cached.wait {
+        Wait::Complete | Wait::NotNeeded => return Attempt::Skip,
         Wait::TimedOut {
             attempts,
             attempted_at,
-        } => {
-            let backoff_elapsed = now.saturating_duration_since(attempted_at)
-                >= Duration::from_secs_f64(MATERIALIZE_RETRY_BACKOFF_SECONDS);
-            if attempts < MATERIALIZE_MAX_ATTEMPTS && backoff_elapsed {
-                Attempt::Run {
-                    prior_timeouts: attempts,
-                }
-            } else {
-                Attempt::Skip
-            }
-        }
+        } => (attempts, attempted_at, MATERIALIZE_RETRY_BACKOFF_SECONDS),
+        Wait::Refused {
+            prior_timeouts,
+            attempted_at,
+        } => (prior_timeouts, attempted_at, REFUSED_RETRY_BACKOFF_SECONDS),
+    };
+    let backoff_elapsed =
+        now.saturating_duration_since(attempted_at) >= Duration::from_secs_f64(backoff_seconds);
+    match cached.wait {
+        _ if timeouts < MATERIALIZE_MAX_ATTEMPTS && backoff_elapsed => Attempt::Run {
+            prior_timeouts: timeouts,
+        },
+        Wait::TimedOut { .. } => Attempt::Check {
+            reassert: backoff_elapsed,
+        },
+        _ => Attempt::Skip,
+    }
+}
+
+/// What a non-blocking [`Attempt::Check`] leaves cached: `Complete` once web
+/// content is present, otherwise the same timeout, restamped when the opt-in
+/// was asked for again so the next request waits a full backoff.
+fn check_outcome(
+    content: WebContent,
+    attempts: u32,
+    reasserted_at: Option<Instant>,
+    cached_at: Instant,
+) -> Wait {
+    match content {
+        WebContent::Present { .. } => Wait::Complete,
+        WebContent::Absent => Wait::TimedOut {
+            attempts,
+            attempted_at: reasserted_at.unwrap_or(cached_at),
+        },
     }
 }
 
@@ -131,15 +182,24 @@ fn wait_outcome(
     opt_in: AccessibilityOptIn,
     prior_timeouts: u32,
     attempted_at: Instant,
-    await_tree: impl FnOnce() -> bool,
+    await_tree: impl FnOnce(bool) -> bool,
 ) -> Option<Wait> {
     match opt_in {
         AccessibilityOptIn::NotAccepted => None,
-        // Chrome builds its web tree asynchronously after either opt-in, so
-        // both wait for it. Returning at once for `AXEnhancedUserInterface`
+        AccessibilityOptIn::NotNeeded => Some(Wait::NotNeeded),
+        AccessibilityOptIn::Refused => Some(Wait::Refused {
+            prior_timeouts,
+            attempted_at,
+        }),
+        // Chrome builds its web tree asynchronously after any of these, so
+        // all wait for it. Returning at once for `AXEnhancedUserInterface`
         // let the first read return browser chrome only (CUA-1766).
-        AccessibilityOptIn::EnhancedUserInterface | AccessibilityOptIn::ManualAccessibility => {
-            Some(if await_tree() {
+        AccessibilityOptIn::EnhancedUserInterface
+        | AccessibilityOptIn::ManualAccessibility
+        | AccessibilityOptIn::Deferred => {
+            // Writing a deferred opt-in again restarts the app's countdown.
+            let reassert = opt_in != AccessibilityOptIn::Deferred;
+            Some(if await_tree(reassert) {
                 Wait::Complete
             } else {
                 Wait::TimedOut {
@@ -155,15 +215,13 @@ unsafe fn count_web_area_descendants(element: AXUIElementRef, depth: u32, cap: &
     if depth == 0 || *cap == 0 {
         return 0;
     }
-    let children = copy_children(element);
     let mut total = 0u32;
-    for child in children {
-        if *cap > 0 {
-            *cap -= 1;
-            total += 1;
-            total += count_web_area_descendants(child, depth - 1, cap);
+    for child in copy_children(element) {
+        if *cap == 0 {
+            break;
         }
-        CFRelease(child as CFTypeRef);
+        *cap -= 1;
+        total += 1 + count_web_area_descendants(*child, depth - 1, cap);
     }
     total
 }
@@ -172,26 +230,27 @@ unsafe fn find_populated_web_area(element: AXUIElementRef, depth: u32, visits: &
     if depth == 0 {
         return 0;
     }
-    let mut populated_nodes = 0u32;
     for child in copy_children(element) {
-        if populated_nodes == 0 && *visits > 0 {
-            *visits -= 1;
-            let role = copy_string_attr(child, "AXRole");
-            populated_nodes = match role.as_deref() {
-                // Menu items are numerous and never hold web content.
-                Some(MENU_BAR_ROLE) => 0,
-                // An AXWebArea with no children is a stub: Chrome has not
-                // built the page tree yet, so it does not count as content.
-                Some(WEB_AREA_ROLE) => {
-                    let mut sample_cap = WEB_AREA_SETTLE_SAMPLE_CAP;
-                    count_web_area_descendants(child, 4, &mut sample_cap)
-                }
-                _ => find_populated_web_area(child, depth - 1, visits),
-            };
+        if *visits == 0 {
+            break;
         }
-        CFRelease(child as CFTypeRef);
+        *visits -= 1;
+        let populated_nodes = match copy_string_attr(*child, "AXRole").as_deref() {
+            // Menu items are numerous and never hold web content.
+            Some(MENU_BAR_ROLE) => 0,
+            // An AXWebArea with no children is a stub: Chrome has not
+            // built the page tree yet, so it does not count as content.
+            Some(WEB_AREA_ROLE) => {
+                let mut sample_cap = WEB_AREA_SETTLE_SAMPLE_CAP;
+                count_web_area_descendants(*child, 4, &mut sample_cap)
+            }
+            _ => find_populated_web_area(*child, depth - 1, visits),
+        };
+        if populated_nodes > 0 {
+            return populated_nodes;
+        }
     }
-    populated_nodes
+    0
 }
 
 unsafe fn probe_web_content(app_element: AXUIElementRef) -> WebContent {
@@ -204,7 +263,9 @@ unsafe fn probe_web_content(app_element: AXUIElementRef) -> WebContent {
     }
 }
 
-fn pump_for(seconds: f64) {
+/// Wait `seconds`, turning the main run loop a bounded number of times so
+/// AppKit can act, then sleeping out the rest. Off the main thread it sleeps.
+pub(crate) fn pump_for(seconds: f64) {
     pump_bounded(seconds, |remaining| {
         crate::permissions::panel::pump_run_loop_briefly(remaining)
     });
@@ -277,19 +338,48 @@ pub unsafe fn ensure_chromium_ax_enabled(pid: i32, app_element: AXUIElementRef) 
         .ok()
         .and_then(|state| state.get(&pid).copied());
     let attempted_at = Instant::now();
+    let chromium_family = || is_chromium_family(pid);
     let prior_timeouts = match next_attempt(cached.as_ref(), stamp, attempted_at) {
         Attempt::Skip => return,
         Attempt::Run { prior_timeouts } => prior_timeouts,
+        Attempt::Check { reassert } => {
+            let (
+                Some(stamp),
+                Some(ProcessEnablement {
+                    wait:
+                        Wait::TimedOut {
+                            attempts,
+                            attempted_at: cached_at,
+                        },
+                    ..
+                }),
+            ) = (stamp, cached)
+            else {
+                return;
+            };
+            let content = probe_web_content(app_element);
+            let reasserted_at = (reassert && content == WebContent::Absent).then(|| {
+                enable_chromium_accessibility(app_element, chromium_family);
+                attempted_at
+            });
+            let wait = check_outcome(content, attempts, reasserted_at, cached_at);
+            if let Ok(mut state) = ENABLEMENT_STATE.lock() {
+                state.insert(pid, ProcessEnablement { stamp, wait });
+            }
+            return;
+        }
     };
     let outcome = wait_outcome(
-        enable_chromium_accessibility(app_element),
+        enable_chromium_accessibility(app_element, chromium_family),
         prior_timeouts,
         attempted_at,
-        || {
+        |reassert| {
             await_web_content(
                 || probe_web_content(app_element),
                 || {
-                    enable_chromium_accessibility(app_element);
+                    if reassert {
+                        enable_chromium_accessibility(app_element, chromium_family);
+                    }
                 },
                 pump_for,
             )
@@ -302,14 +392,55 @@ pub unsafe fn ensure_chromium_ax_enabled(pid: i32, app_element: AXUIElementRef) 
     }
 }
 
-/// Whether the cached opt-in belongs to the process lifetime observed now.
+/// Whether the cached entry is an accepted opt-in of the process lifetime observed now.
 fn opted_in(cached: Option<&ProcessEnablement>, observed: Option<ProcessStartStamp>) -> bool {
-    matches!((cached, observed), (Some(cached), Some(observed)) if cached.stamp == observed)
+    matches!(
+        (cached, observed),
+        (Some(cached), Some(observed))
+            if cached.stamp == observed
+                && !matches!(cached.wait, Wait::NotNeeded | Wait::Refused { .. })
+    )
+}
+
+/// Whether the cached entry says this process lifetime accepted the opt-in
+/// but its last look found no web content.
+fn pending(cached: Option<&ProcessEnablement>, observed: Option<ProcessStartStamp>) -> bool {
+    matches!(
+        (cached, observed),
+        (Some(cached), Some(observed))
+            if cached.stamp == observed && matches!(cached.wait, Wait::TimedOut { .. })
+    )
+}
+
+/// Whether `pid` is a Chromium or Electron process that accepted the
+/// accessibility opt-in yet, at the driver's last look, had built no web
+/// content tree: its windows show browser chrome only. The driver keeps
+/// checking on every read, so this clears once the page tree appears.
+pub fn web_content_pending(pid: i32) -> bool {
+    let cached = ENABLEMENT_STATE
+        .lock()
+        .ok()
+        .and_then(|state| state.get(&pid).copied());
+    pending(cached.as_ref(), process_start_stamp(pid))
+}
+
+/// A window read found page content, so the app has built its page tree
+/// whatever the app-wide look said: that one misses windows on another Space
+/// (#10314). Later reads stop waiting for the tree and asking for it again.
+pub fn web_content_seen(pid: i32) {
+    let stamp = process_start_stamp(pid);
+    if let Ok(mut state) = ENABLEMENT_STATE.lock() {
+        if let Some(cached) = state.get_mut(&pid) {
+            if pending(Some(cached), stamp) {
+                cached.wait = Wait::Complete;
+            }
+        }
+    }
 }
 
 /// Whether this process lifetime accepted the Chromium accessibility opt-in,
 /// i.e. its windows hold Chromium web content.
-fn chromium_web_process(pid: i32) -> bool {
+pub(super) fn chromium_web_process(pid: i32) -> bool {
     let cached = ENABLEMENT_STATE
         .lock()
         .ok()
@@ -334,31 +465,26 @@ fn hit_test_point(web_area: [f64; 4], window: Option<[f64; 4]>) -> (f64, f64) {
     (x + w / 2.0, y + h / 2.0)
 }
 
-/// First `AXWebArea` under `element`, retained, within a bounded walk.
-unsafe fn find_web_area(
-    element: AXUIElementRef,
-    depth: u32,
-    visits: &mut u32,
-) -> Option<AXUIElementRef> {
+/// First `AXWebArea` under `element` within a bounded walk.
+unsafe fn find_web_area(element: AXUIElementRef, depth: u32, visits: &mut u32) -> Option<Ax> {
     if depth == 0 {
         return None;
     }
-    let mut found = None;
     for child in copy_children(element) {
-        if found.is_none() && *visits > 0 {
-            *visits -= 1;
-            match copy_string_attr(child, "AXRole").as_deref() {
-                Some(MENU_BAR_ROLE) => {}
-                Some(WEB_AREA_ROLE) => {
-                    found = Some(child);
-                    continue;
-                }
-                _ => found = find_web_area(child, depth - 1, visits),
-            }
+        if *visits == 0 {
+            break;
         }
-        CFRelease(child as CFTypeRef);
+        *visits -= 1;
+        let found = match copy_string_attr(*child, "AXRole").as_deref() {
+            Some(MENU_BAR_ROLE) => None,
+            Some(WEB_AREA_ROLE) => return Some(child),
+            _ => find_web_area(*child, depth - 1, visits),
+        };
+        if found.is_some() {
+            return found;
+        }
     }
-    found
+    None
 }
 
 /// Bring the browser-side accessibility tree of `window`'s web content up to
@@ -382,22 +508,13 @@ pub unsafe fn flush_pending_web_updates(pid: i32, window: AXUIElementRef) -> boo
         return false;
     }
     let mut visits = WEB_AREA_PROBE_NODES;
-    let Some(web_area) = find_web_area(window, WEB_AREA_MAX_DEPTH, &mut visits) else {
-        return false;
-    };
-    let area = element_screen_rect(web_area);
-    CFRelease(web_area as CFTypeRef);
-    let Some(area) = area else {
+    let Some(area) = find_web_area(window, WEB_AREA_MAX_DEPTH, &mut visits)
+        .and_then(|web_area| element_screen_rect(*web_area))
+    else {
         return false;
     };
     let (x, y) = hit_test_point(area, element_screen_rect(window));
-    match element_at_screen_position(pid, x, y) {
-        Some(hit) => {
-            CFRelease(hit as CFTypeRef);
-            true
-        }
-        None => false,
-    }
+    element_at_screen_position(pid, x, y).is_some()
 }
 
 /// [`flush_pending_web_updates`] for the window holding `element`.
@@ -406,15 +523,9 @@ pub unsafe fn flush_pending_web_updates(pid: i32, window: AXUIElementRef) -> boo
 ///
 /// `element` must be a valid `AXUIElementRef` of `pid`.
 pub unsafe fn flush_pending_web_updates_for_element(pid: i32, element: AXUIElementRef) -> bool {
-    if !chromium_web_process(pid) {
-        return false;
-    }
-    let Some(window) = copy_element_attr(element, "AXWindow") else {
-        return false;
-    };
-    let flushed = flush_pending_web_updates(pid, window);
-    CFRelease(window as CFTypeRef);
-    flushed
+    chromium_web_process(pid)
+        && copy_element_attr(element, "AXWindow")
+            .is_some_and(|window| flush_pending_web_updates(pid, *window))
 }
 
 #[cfg(test)]
@@ -508,6 +619,30 @@ mod tests {
             !opted_in(None, Some(launch)),
             "a process that never accepted the opt-in (native app) gets no flush"
         );
+        let native = ProcessEnablement {
+            stamp: launch,
+            wait: Wait::NotNeeded,
+        };
+        assert!(
+            !opted_in(Some(&native), Some(launch)),
+            "a native app that needed no opt-in gets no flush"
+        );
+        assert_eq!(
+            next_attempt(Some(&native), Some(launch), now + Duration::from_secs(3600)),
+            Attempt::Skip,
+            "a native app is classified once per process lifetime"
+        );
+        let refused = ProcessEnablement {
+            stamp: launch,
+            wait: Wait::Refused {
+                prior_timeouts: 0,
+                attempted_at: now,
+            },
+        };
+        assert!(
+            !opted_in(Some(&refused), Some(launch)),
+            "a process that refused the opt-in gets no flush"
+        );
     }
 
     #[test]
@@ -566,21 +701,26 @@ mod tests {
     }
 
     #[test]
-    fn both_chromium_opt_ins_wait_for_web_content_and_others_do_not() {
+    fn chromium_opt_ins_wait_for_web_content_and_others_do_not() {
         let now = Instant::now();
-        for opt_in in [
-            AccessibilityOptIn::EnhancedUserInterface,
-            AccessibilityOptIn::ManualAccessibility,
+        for (opt_in, may_reassert) in [
+            (AccessibilityOptIn::EnhancedUserInterface, true),
+            (AccessibilityOptIn::ManualAccessibility, true),
+            (AccessibilityOptIn::Deferred, false),
         ] {
             let polls = Cell::new(0u32);
-            let ready = wait_outcome(opt_in, 0, now, || {
+            let ready = wait_outcome(opt_in, 0, now, |reassert| {
                 polls.set(polls.get() + 1);
+                assert_eq!(
+                    reassert, may_reassert,
+                    "{opt_in:?}: writing a deferred opt-in again restarts Chrome's countdown"
+                );
                 true
             });
             assert_eq!(ready, Some(Wait::Complete));
             assert_eq!(polls.get(), 1, "{opt_in:?} must wait for the web tree");
             assert_eq!(
-                wait_outcome(opt_in, 1, now, || false),
+                wait_outcome(opt_in, 1, now, |_| false),
                 Some(Wait::TimedOut {
                     attempts: 2,
                     attempted_at: now
@@ -590,7 +730,15 @@ mod tests {
         }
         let polls = Cell::new(0u32);
         assert_eq!(
-            wait_outcome(AccessibilityOptIn::NotAccepted, 0, now, || {
+            wait_outcome(AccessibilityOptIn::NotNeeded, 0, now, |_| {
+                polls.set(polls.get() + 1);
+                false
+            }),
+            Some(Wait::NotNeeded),
+            "a native app needs no enablement"
+        );
+        assert_eq!(
+            wait_outcome(AccessibilityOptIn::NotAccepted, 0, now, |_| {
                 polls.set(polls.get() + 1);
                 false
             }),
@@ -600,11 +748,39 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_opt_in_is_not_repeated_until_chrome_had_time_to_act_on_it() {
+        let now = Instant::now();
+        let stamp = (100, 10);
+        let backoff = Duration::from_secs_f64(REFUSED_RETRY_BACKOFF_SECONDS);
+        let polls = Cell::new(0u32);
+        let wait = wait_outcome(AccessibilityOptIn::Refused, 1, now, |_| {
+            polls.set(polls.get() + 1);
+            false
+        });
+        assert_eq!(polls.get(), 0, "a refusal must not pay the wait");
+
+        let refused = ProcessEnablement {
+            stamp,
+            wait: wait.expect("a refusal must be cached"),
+        };
+        assert_eq!(
+            next_attempt(Some(&refused), Some(stamp), now + backoff / 2),
+            Attempt::Skip,
+            "a repeated request restarts Chrome's countdown, so its web tree never appears"
+        );
+        assert_eq!(
+            next_attempt(Some(&refused), Some(stamp), now + backoff),
+            Attempt::Run { prior_timeouts: 1 },
+            "a refusal must keep the timeouts already paid for this process"
+        );
+    }
+
+    #[test]
     fn a_materialized_tree_is_cached_for_the_process_lifetime() {
         let now = Instant::now();
         let stamp = (100, 10);
 
-        let wait = wait_outcome(AccessibilityOptIn::ManualAccessibility, 0, now, || true);
+        let wait = wait_outcome(AccessibilityOptIn::ManualAccessibility, 0, now, |_| true);
         assert_eq!(wait, Some(Wait::Complete));
 
         let cached = ProcessEnablement {
@@ -624,7 +800,7 @@ mod tests {
         let stamp = (100, 10);
         let backoff = Duration::from_secs_f64(MATERIALIZE_RETRY_BACKOFF_SECONDS);
 
-        let wait = wait_outcome(AccessibilityOptIn::ManualAccessibility, 0, now, || false);
+        let wait = wait_outcome(AccessibilityOptIn::ManualAccessibility, 0, now, |_| false);
         assert_eq!(
             wait,
             Some(Wait::TimedOut {
@@ -639,7 +815,7 @@ mod tests {
         };
         assert_eq!(
             next_attempt(Some(&timed_out), Some(stamp), now),
-            Attempt::Skip,
+            Attempt::Check { reassert: false },
             "a timed-out process must not re-pay the wait on the next walk"
         );
         assert_eq!(
@@ -647,19 +823,116 @@ mod tests {
             Attempt::Run { prior_timeouts: 1 },
             "a timed-out process must be retried once the backoff elapsed"
         );
+    }
 
-        let exhausted = ProcessEnablement {
+    #[test]
+    fn a_tree_that_appears_after_the_waits_ran_out_is_still_noticed() {
+        // #7698: a fresh Chrome built its page tree only after the driver had
+        // paid every blocking wait. Later reads must keep looking, without
+        // waiting, and keep asking at the backoff cadence.
+        let now = Instant::now();
+        let stamp = (100, 10);
+        let backoff = Duration::from_secs_f64(MATERIALIZE_RETRY_BACKOFF_SECONDS);
+        let mut cached = ProcessEnablement {
             stamp,
             wait: Wait::TimedOut {
                 attempts: MATERIALIZE_MAX_ATTEMPTS,
                 attempted_at: now,
             },
         };
+        assert!(pending(Some(&cached), Some(stamp)));
+
+        let early = now + backoff / 2;
         assert_eq!(
-            next_attempt(Some(&exhausted), Some(stamp), now + backoff * 1000),
-            Attempt::Skip,
-            "the wait must be paid a bounded number of times per process lifetime"
+            next_attempt(Some(&cached), Some(stamp), early),
+            Attempt::Check { reassert: false }
         );
+        cached.wait = check_outcome(WebContent::Absent, MATERIALIZE_MAX_ATTEMPTS, None, now);
+        assert_eq!(
+            cached.wait,
+            Wait::TimedOut {
+                attempts: MATERIALIZE_MAX_ATTEMPTS,
+                attempted_at: now
+            },
+            "a look that asks nothing keeps the backoff running"
+        );
+
+        let due = now + backoff;
+        assert_eq!(
+            next_attempt(Some(&cached), Some(stamp), due),
+            Attempt::Check { reassert: true },
+            "the blocking wait is paid a bounded number of times per process lifetime"
+        );
+        cached.wait = check_outcome(WebContent::Absent, MATERIALIZE_MAX_ATTEMPTS, Some(due), now);
+        assert_eq!(
+            next_attempt(Some(&cached), Some(stamp), due + backoff / 2),
+            Attempt::Check { reassert: false },
+            "asking again restarts the backoff instead of asking on every read"
+        );
+
+        cached.wait = check_outcome(
+            WebContent::Present { nodes: 12 },
+            MATERIALIZE_MAX_ATTEMPTS,
+            None,
+            now,
+        );
+        assert_eq!(cached.wait, Wait::Complete);
+        assert!(!pending(Some(&cached), Some(stamp)));
+        assert_eq!(
+            next_attempt(Some(&cached), Some(stamp), due + backoff * 10),
+            Attempt::Skip,
+            "once the page tree appears the process needs nothing more"
+        );
+    }
+
+    /// #10314: the page tree of a window on another Space.
+    #[test]
+    fn page_content_found_by_a_read_ends_the_wait_for_it() {
+        let pid = std::process::id() as i32;
+        let timed_out = ProcessEnablement {
+            stamp: process_start_stamp(pid).unwrap(),
+            wait: Wait::TimedOut {
+                attempts: 1,
+                attempted_at: Instant::now(),
+            },
+        };
+        let previous = ENABLEMENT_STATE.lock().unwrap().insert(pid, timed_out);
+        assert!(web_content_pending(pid));
+        web_content_seen(pid);
+        assert!(!web_content_pending(pid));
+        let mut state = ENABLEMENT_STATE.lock().unwrap();
+        assert_eq!(state.remove(&pid).unwrap().wait, Wait::Complete);
+        state.extend(previous.map(|previous| (pid, previous)));
+    }
+
+    #[test]
+    fn only_a_timed_out_opt_in_of_this_lifetime_is_pending() {
+        let now = Instant::now();
+        let stamp = (100, 10);
+        let timed_out = ProcessEnablement {
+            stamp,
+            wait: Wait::TimedOut {
+                attempts: 1,
+                attempted_at: now,
+            },
+        };
+        assert!(pending(Some(&timed_out), Some(stamp)));
+        assert!(!pending(Some(&timed_out), Some((101, 20))));
+        assert!(!pending(Some(&timed_out), None));
+        assert!(!pending(None, Some(stamp)));
+        for wait in [
+            Wait::Complete,
+            Wait::NotNeeded,
+            Wait::Refused {
+                prior_timeouts: 1,
+                attempted_at: now,
+            },
+        ] {
+            assert!(
+                !pending(Some(&ProcessEnablement { stamp, wait }), Some(stamp)),
+                "{wait:?} is not a page tree the driver is still waiting for"
+            );
+        }
     }
 
     #[test]

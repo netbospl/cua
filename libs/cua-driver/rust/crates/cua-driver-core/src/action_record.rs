@@ -100,8 +100,6 @@ pub enum ActionTransport {
     LinuxHyprlandForegroundInput,
     LinuxX11ConfigureWindow,
     BrowserCdpInputMouse,
-    BrowserCdpInputKey,
-    BrowserCdpRuntimeFunction,
 }
 
 impl ActionTransport {
@@ -140,8 +138,6 @@ impl ActionTransport {
         Self::LinuxHyprlandForegroundInput,
         Self::LinuxX11ConfigureWindow,
         Self::BrowserCdpInputMouse,
-        Self::BrowserCdpInputKey,
-        Self::BrowserCdpRuntimeFunction,
     ];
 
     pub const fn route(self) -> ActionRoute {
@@ -179,8 +175,7 @@ impl ActionTransport {
             Self::WindowsSetWindowPos | Self::LinuxX11ConfigureWindow | Self::MacosAppleEvent => {
                 ActionRoute::SystemApi
             }
-            Self::BrowserCdpRuntimeFunction => ActionRoute::Dom,
-            Self::BrowserCdpInputMouse | Self::BrowserCdpInputKey => ActionRoute::TrustedInput,
+            Self::BrowserCdpInputMouse => ActionRoute::TrustedInput,
         }
     }
 }
@@ -192,7 +187,6 @@ pub enum ActionRoute {
     SyntheticEvents,
     GlobalInput,
     SystemApi,
-    Dom,
     TrustedInput,
 }
 
@@ -246,7 +240,6 @@ pub enum EscalationKind {
     RefreshPageState,
     RequestPermission,
     ElevateAccess,
-    ExpandCaptureScope,
     PrepareSession,
     RetryWithForegroundDelivery,
 }
@@ -272,6 +265,9 @@ pub struct ActionExecutionRecord {
     pub delivered_count: Option<u32>,
     pub detail: Option<String>,
     pub refusal: Option<ActionRefusal>,
+    /// Value-setting actions only: what was observed of the app's own
+    /// end-of-edit for the written value.
+    pub committed: Option<cua_driver_contract::ActionCommit>,
 }
 
 impl ActionExecutionRecord {
@@ -292,6 +288,7 @@ impl ActionExecutionRecord {
             delivered_count: None,
             detail: None,
             refusal: None,
+            committed: None,
         }
     }
 
@@ -301,6 +298,19 @@ impl ActionExecutionRecord {
         requested_delivery: RequestedDelivery,
     ) -> ActionExecutionRecordBuilder {
         ActionExecutionRecordBuilder::new(effect, transport, requested_delivery)
+    }
+
+    /// A `hover` record. A cursor move gives an app nothing to confirm,
+    /// so the effect is unverifiable and no app delivery applies, whether the
+    /// user's real pointer or only the drawn agent cursor moved.
+    pub fn cursor_move(transport: ActionTransport, call: &crate::call::Call) -> Self {
+        let mut record = Self::new(
+            ActionEffect::Unverifiable,
+            transport,
+            call.requested_delivery(),
+        );
+        record.actual_delivery = Some(ActualDelivery::NotApplicable);
+        record
     }
 
     pub fn validate(&self) -> Result<(), ActionRecordValidationError> {
@@ -360,7 +370,6 @@ impl ActionExecutionRecord {
                 ActionRoute::SyntheticEvents => cua_driver_contract::ActionRoute::SyntheticEvents,
                 ActionRoute::GlobalInput => cua_driver_contract::ActionRoute::GlobalInput,
                 ActionRoute::SystemApi => cua_driver_contract::ActionRoute::SystemApi,
-                ActionRoute::Dom => cua_driver_contract::ActionRoute::Dom,
                 ActionRoute::TrustedInput => cua_driver_contract::ActionRoute::TrustedInput,
             },
             delivery: projection
@@ -425,10 +434,6 @@ impl ActionExecutionRecord {
                         ActionEscalationTarget::Session,
                         ActionEscalationReason::PermissionRequired,
                     ),
-                    EscalationKind::ExpandCaptureScope => (
-                        ActionEscalationTarget::Session,
-                        ActionEscalationReason::RouteUnavailable,
-                    ),
                     EscalationKind::PrepareSession => (
                         ActionEscalationTarget::Session,
                         ActionEscalationReason::RouteUnavailable,
@@ -464,6 +469,7 @@ impl ActionExecutionRecord {
             hint: None,
             next_call: None,
             fast_path: None,
+            committed: self.committed,
         })
     }
 
@@ -482,36 +488,34 @@ impl ActionExecutionRecord {
         if !is_action_tool(tool_name) {
             return None;
         }
-        let requested_delivery = requested_delivery(tool_name, args);
+        let effect = legacy_effect(structured);
+        // Every successful `hover` producer attaches its own record;
+        // only its refusals still come through here.
+        if tool_name == "click" && args["button"] == "none" && effect != ActionEffect::Refused {
+            return None;
+        }
+        let requested_delivery = requested_delivery(args);
         let raw_path = structured
             .get("path")
             .or_else(|| structured.get("route"))
             .and_then(serde_json::Value::as_str);
         let transport = transport_from_legacy(tool_name, args, raw_path)?;
-        let effect = legacy_effect(structured);
-        let actual_delivery =
-            actual_delivery_from_legacy(tool_name, args, structured, raw_path, transport, effect);
+        let actual_delivery = actual_delivery_from_legacy(args, structured, raw_path, effect);
 
         let mut record = Self::new(effect, transport, requested_delivery);
         record.actual_delivery = actual_delivery;
         record.delivered_count = structured
             .get("delivered_chars")
-            .or_else(|| structured.pointer("/refusal/detail/delivered_chars"))
             .and_then(serde_json::Value::as_u64)
             .and_then(|count| u32::try_from(count).ok());
+        record.committed = structured
+            .get("committed")
+            .and_then(serde_json::Value::as_str)
+            .and_then(cua_driver_contract::ActionCommit::from_wire);
 
         if legacy_has_publishable_readback(tool_name, structured) {
             record.evidence.push(ActionEvidence {
-                kind: if matches!(
-                    transport,
-                    ActionTransport::BrowserCdpInputMouse
-                        | ActionTransport::BrowserCdpInputKey
-                        | ActionTransport::BrowserCdpRuntimeFunction
-                ) {
-                    EvidenceKind::BrowserReadback
-                } else {
-                    EvidenceKind::AccessibilityReadback
-                },
+                kind: EvidenceKind::AccessibilityReadback,
                 detail: structured
                     .get("verify")
                     .and_then(serde_json::Value::as_str)
@@ -527,7 +531,7 @@ impl ActionExecutionRecord {
                 Some("foreground") => Some(EscalationKind::RetryWithForegroundDelivery),
                 Some("px" | "pixel") => Some(EscalationKind::RetryWithPixelTarget),
                 Some("page") => Some(EscalationKind::RetryWithPageAction),
-                Some("session") => Some(EscalationKind::ExpandCaptureScope),
+                Some("session") => Some(EscalationKind::PrepareSession),
                 _ => None,
             };
             if let Some(kind) = kind {
@@ -539,11 +543,6 @@ impl ActionExecutionRecord {
                         .map(str::to_owned),
                 });
             }
-        } else if let Some(code) = structured
-            .pointer("/refusal/code")
-            .and_then(serde_json::Value::as_str)
-        {
-            record.escalation = browser_refusal_escalation(code);
         }
         // Producers may declare explicit evidence items (`{kind, detail}`);
         // only the kinds the public contract publishes can carry a
@@ -631,7 +630,7 @@ pub fn is_action_tool(tool_name: &str) -> bool {
     cua_driver_contract::is_action_result_tool(tool_name)
 }
 
-fn requested_delivery(tool_name: &str, args: &serde_json::Value) -> RequestedDelivery {
+fn requested_delivery(args: &serde_json::Value) -> RequestedDelivery {
     match args
         .get("delivery_mode")
         .and_then(serde_json::Value::as_str)
@@ -639,13 +638,6 @@ fn requested_delivery(tool_name: &str, args: &serde_json::Value) -> RequestedDel
         Some("foreground") => RequestedDelivery::Foreground,
         Some("background") => RequestedDelivery::Background,
         _ if args.get("scope").and_then(serde_json::Value::as_str) == Some("desktop") => {
-            RequestedDelivery::NotApplicable
-        }
-        _ if matches!(
-            tool_name,
-            "browser_click" | "browser_pointer" | "browser_type"
-        ) =>
-        {
             RequestedDelivery::NotApplicable
         }
         _ => RequestedDelivery::Background,
@@ -675,19 +667,7 @@ fn legacy_refusal(structured: &serde_json::Value) -> Option<ActionRefusal> {
 
 fn legacy_effect(structured: &serde_json::Value) -> ActionEffect {
     if structured.get("status").and_then(serde_json::Value::as_str) == Some("refused") {
-        let is_partial = structured
-            .pointer("/refusal/code")
-            .and_then(serde_json::Value::as_str)
-            == Some("browser_input_incomplete")
-            && structured
-                .pointer("/refusal/detail/delivered_chars")
-                .and_then(serde_json::Value::as_u64)
-                .is_some_and(|count| count > 0);
-        return if is_partial {
-            ActionEffect::Partial
-        } else {
-            ActionEffect::Refused
-        };
+        return ActionEffect::Refused;
     }
     match structured.get("effect").and_then(serde_json::Value::as_str) {
         Some("confirmed") => ActionEffect::Confirmed,
@@ -698,31 +678,6 @@ fn legacy_effect(structured: &serde_json::Value) -> ActionEffect {
     }
 }
 
-fn browser_refusal_escalation(code: &str) -> Option<ActionEscalation> {
-    let kind = match code {
-        "browser_consent_required" | "browser_consent_revoked" | "browser_origin_outside_scope" => {
-            EscalationKind::RequestPermission
-        }
-        "browser_requires_setup"
-        | "browser_route_unavailable"
-        | "browser_endpoint_owner_mismatch"
-        | "browser_reconnect_exhausted" => EscalationKind::PrepareSession,
-        "browser_binding_ambiguous"
-        | "browser_binding_stale"
-        | "browser_wrong_target_refused"
-        | "browser_tab_required"
-        | "browser_tab_not_found"
-        | "browser_ref_stale"
-        | "browser_input_trust_unavailable"
-        | "browser_action_unavailable" => EscalationKind::RefreshPageState,
-        // A delivered prefix is already represented by `effect: partial` and
-        // `delivery.delivered_count`; verification decides whether to stop.
-        "browser_input_incomplete" => return None,
-        _ => return None,
-    };
-    Some(ActionEscalation { kind, detail: None })
-}
-
 /// Legacy `verified` was not a sufficient proof by itself: some action
 /// producers used it as a delivery acknowledgement. Value-changing tools may
 /// promote that bit when their platform implementation compares a fresh value
@@ -730,7 +685,7 @@ fn browser_refusal_escalation(code: &str) -> Option<ActionEscalation> {
 /// explicit accessibility read-back evidence, as the macOS collection-item
 /// selection fallback does after observing `AXSelected`.
 fn legacy_has_publishable_readback(tool_name: &str, structured: &serde_json::Value) -> bool {
-    let value_readback_tool = matches!(tool_name, "type_text" | "type_text_chars" | "set_value");
+    let value_readback_tool = matches!(tool_name, "type_text" | "set_value");
     let click_selection_readback = tool_name == "click"
         && structured
             .get("evidence")
@@ -759,19 +714,19 @@ fn transport_from_legacy(
     let transport = match path {
         "ax" | "ax_fg" => {
             if cfg!(target_os = "macos") {
-                if matches!(tool_name, "type_text" | "type_text_chars" | "set_value") {
+                if matches!(tool_name, "type_text" | "set_value") {
                     ActionTransport::MacosAxValue
                 } else {
                     ActionTransport::MacosAxAction
                 }
             } else if cfg!(target_os = "windows") {
-                if matches!(tool_name, "type_text" | "type_text_chars" | "set_value") {
+                if matches!(tool_name, "type_text" | "set_value") {
                     ActionTransport::WindowsUiaValue
                 } else {
                     ActionTransport::WindowsUiaInvoke
                 }
             } else {
-                if matches!(tool_name, "type_text" | "type_text_chars" | "set_value") {
+                if matches!(tool_name, "type_text" | "set_value") {
                     ActionTransport::LinuxAtSpiValue
                 } else {
                     ActionTransport::LinuxAtSpiAction
@@ -784,7 +739,6 @@ fn transport_from_legacy(
         "msaa" => ActionTransport::WindowsMsaaAction,
         "post_message" | "PostMessage" => ActionTransport::WindowsPostMessage,
         "SendInput" => ActionTransport::WindowsSendInput,
-        "SetCursorPos" => ActionTransport::WindowsSetCursorPos,
         "atspi" | "wayland_atspi" | "x11_atspi" => ActionTransport::LinuxAtSpiAction,
         "pty" => ActionTransport::LinuxPty,
         // set_value's keyboard fallback on Linux: the field (or combo box)
@@ -803,6 +757,12 @@ fn transport_from_legacy(
             ActionTransport::LinuxCuaCompositorInject
         }
         "hid" | "cgevent_hid" | "cgevent_fg" => ActionTransport::MacosCgEventHid,
+        // A GTK 3 app held AppKit-active by the activation event, with the
+        // click posted to its pid as NSEvent-built events.
+        "appkit_activated" => ActionTransport::MacosCgEventPid,
+        // macOS Electron `drag` through Chromium trusted input in the app's
+        // main process (CDP Input or sendInputEvent).
+        "trusted" => ActionTransport::BrowserCdpInputMouse,
         "cgevent" => {
             if args
                 .get("delivery_mode")
@@ -814,8 +774,6 @@ fn transport_from_legacy(
                 ActionTransport::MacosCgEventPid
             }
         }
-        "dom_event" => ActionTransport::BrowserCdpRuntimeFunction,
-        "trusted" => ActionTransport::BrowserCdpInputMouse,
         "key_events" | "key_events_fg" => {
             let foreground = path.ends_with("_fg")
                 || args
@@ -867,15 +825,10 @@ fn transport_from_legacy(
                 ActionTransport::LinuxXTest
             }
         }
-        "" if matches!(tool_name, "browser_click" | "browser_pointer") => {
-            if args.get("input_route").and_then(serde_json::Value::as_str) == Some("dom_event") {
-                ActionTransport::BrowserCdpRuntimeFunction
-            } else {
-                ActionTransport::BrowserCdpInputMouse
-            }
-        }
-        "" if tool_name == "browser_type" => ActionTransport::BrowserCdpInputKey,
-        "" if tool_name == "move_cursor"
+        // Only hover refusals reach here: an agent-cursor or window
+        // move was aimed at the overlay.
+        "" if tool_name == "click"
+            && args["button"] == "none"
             && args.get("scope").and_then(serde_json::Value::as_str) != Some("desktop") =>
         {
             ActionTransport::AgentCursorOverlay
@@ -889,11 +842,7 @@ fn transport_from_legacy(
                 ActionTransport::LinuxXTest
             }
         }
-        "" if matches!(
-            tool_name,
-            "type_text" | "type_text_chars" | "press_key" | "hotkey"
-        ) =>
-        {
+        "" if matches!(tool_name, "type_text" | "press_key") => {
             if cfg!(target_os = "macos") {
                 ActionTransport::MacosCgEventPid
             } else if cfg!(target_os = "windows") {
@@ -921,15 +870,7 @@ fn transport_from_legacy(
         }
         "" if matches!(
             tool_name,
-            "click"
-                | "double_click"
-                | "right_click"
-                | "scroll"
-                | "drag"
-                | "mouse_drag"
-                | "parallel_mouse_drag"
-                | "mouse_button_down"
-                | "mouse_button_up"
+            "click" | "scroll" | "drag" | "parallel_mouse_drag"
         ) =>
         {
             if cfg!(target_os = "macos") {
@@ -962,31 +903,15 @@ fn transport_from_legacy(
 }
 
 fn actual_delivery_from_legacy(
-    tool_name: &str,
     args: &serde_json::Value,
     structured: &serde_json::Value,
     raw_path: Option<&str>,
-    transport: ActionTransport,
     effect: ActionEffect,
 ) -> Option<ActualDelivery> {
     if effect == ActionEffect::Refused {
         return None;
     }
-    if matches!(
-        tool_name,
-        "browser_click" | "browser_pointer" | "browser_type"
-    ) {
-        return match structured
-            .get("delivery_mode")
-            .and_then(serde_json::Value::as_str)
-        {
-            Some("foreground") => Some(ActualDelivery::Foreground),
-            _ => Some(ActualDelivery::Background),
-        };
-    }
-    if transport == ActionTransport::AgentCursorOverlay
-        || args.get("scope").and_then(serde_json::Value::as_str) == Some("desktop")
-    {
+    if args.get("scope").and_then(serde_json::Value::as_str) == Some("desktop") {
         return Some(ActualDelivery::NotApplicable);
     }
     if let Some(delivery) = structured_delivery_mode(args, structured) {
@@ -1066,7 +991,6 @@ fn route_name(route: ActionRoute) -> &'static str {
         ActionRoute::SyntheticEvents => "synthetic_events",
         ActionRoute::GlobalInput => "global_input",
         ActionRoute::SystemApi => "system_api",
-        ActionRoute::Dom => "dom",
         ActionRoute::TrustedInput => "trusted_input",
     }
 }
@@ -1109,7 +1033,6 @@ fn escalation_kind_name(kind: EscalationKind) -> &'static str {
         EscalationKind::RefreshPageState => "refresh_page_state",
         EscalationKind::RequestPermission => "request_permission",
         EscalationKind::ElevateAccess => "elevate_access",
-        EscalationKind::ExpandCaptureScope => "expand_capture_scope",
         EscalationKind::PrepareSession => "prepare_session",
         EscalationKind::RetryWithForegroundDelivery => "retry_with_foreground_delivery",
     }
@@ -1151,8 +1074,6 @@ fn transport_name(transport: ActionTransport) -> &'static str {
         ActionTransport::LinuxHyprlandForegroundInput => "linux_hyprland_foreground_input",
         ActionTransport::LinuxX11ConfigureWindow => "linux_x11_configure_window",
         ActionTransport::BrowserCdpInputMouse => "browser_cdp_input_mouse",
-        ActionTransport::BrowserCdpInputKey => "browser_cdp_input_key",
-        ActionTransport::BrowserCdpRuntimeFunction => "browser_cdp_runtime_function",
     }
 }
 
@@ -1298,7 +1219,7 @@ mod tests {
     }
 
     #[test]
-    fn every_transport_maps_to_one_of_the_six_stable_routes() {
+    fn every_transport_projects_to_its_stable_route() {
         let mut routes = Vec::new();
         for transport in ActionTransport::ALL {
             let record = ActionExecutionRecord::builder(
@@ -1317,7 +1238,6 @@ mod tests {
         assert!(routes.contains(&ActionRoute::SyntheticEvents));
         assert!(routes.contains(&ActionRoute::GlobalInput));
         assert!(routes.contains(&ActionRoute::SystemApi));
-        assert!(routes.contains(&ActionRoute::Dom));
         assert!(routes.contains(&ActionRoute::TrustedInput));
     }
 
@@ -1338,10 +1258,6 @@ mod tests {
         assert_eq!(
             ActionTransport::LinuxHyprlandIsolatedInput.route(),
             ActionRoute::SyntheticEvents
-        );
-        assert_eq!(
-            transport_name(ActionTransport::LinuxHyprlandForegroundInput),
-            "linux_hyprland_foreground_input"
         );
     }
 
@@ -1495,11 +1411,6 @@ mod tests {
                 ActionEscalationReason::PermissionRequired,
             ),
             (
-                EscalationKind::ExpandCaptureScope,
-                ActionEscalationTarget::Session,
-                ActionEscalationReason::RouteUnavailable,
-            ),
-            (
                 EscalationKind::PrepareSession,
                 ActionEscalationTarget::Session,
                 ActionEscalationReason::RouteUnavailable,
@@ -1615,6 +1526,102 @@ mod tests {
         );
     }
 
+    /// What every `hover` producer publishes: only a cursor moved, so
+    /// no effect is provable and no app delivery applies. The route is
+    /// global input for the user's real pointer and synthetic events for the
+    /// drawn agent cursor, including window-target hover moves.
+    #[test]
+    fn hover_publishes_the_pinned_cursor_projection() {
+        let projection = |route: &str| {
+            serde_json::json!({
+                "effect": "unverifiable",
+                "route": route,
+                "delivery": {"mode": "not_applicable"},
+            })
+        };
+        let cases = [
+            (ActionTransport::MacosCgEventHid, "global_input"),
+            (ActionTransport::WindowsSetCursorPos, "global_input"),
+            (ActionTransport::LinuxWaylandVirtualPointer, "global_input"),
+            (ActionTransport::LinuxXTest, "global_input"),
+            (ActionTransport::AgentCursorOverlay, "synthetic_events"),
+        ];
+        for (transport, route) in cases {
+            let record = ActionExecutionRecord::cursor_move(transport, &Default::default());
+            assert_eq!(
+                serde_json::to_value(record.public_result().unwrap()).unwrap(),
+                projection(route),
+                "{transport:?}"
+            );
+        }
+    }
+
+    /// A `hover` producer builds its own record; a text-only result
+    /// no longer normalizes, so a producer that drops its record fails at
+    /// the dispatch seam instead of publishing a guessed route.
+    #[test]
+    fn hover_is_not_interpreted_from_legacy_payloads() {
+        for args in [
+            serde_json::json!({"button":"none","x": 1, "y": 1}),
+            serde_json::json!({"button":"none","x": 1, "y": 1, "scope": "desktop"}),
+        ] {
+            assert_eq!(
+                ActionExecutionRecord::from_legacy("click", &args, &serde_json::Value::Null),
+                None,
+                "{args}"
+            );
+        }
+    }
+
+    /// A refused agent-cursor move, such as macOS without its overlay
+    /// host, still records a refusal on the overlay route.
+    #[test]
+    fn hover_refusal_normalizes_on_the_overlay_route() {
+        let record = ActionExecutionRecord::from_legacy(
+            "click",
+            &serde_json::json!({"button":"none","x": 10, "y": 20}),
+            &serde_json::json!({
+                "status": "refused",
+                "refusal": {
+                    "code": "facility_unavailable",
+                    "facility": "macos_cursor_overlay",
+                    "message": "macOS agent cursor overlay is unavailable",
+                }
+            }),
+        )
+        .expect("a hover refusal normalizes");
+        assert_eq!(record.effect, ActionEffect::Refused);
+        assert_eq!(record.transport, ActionTransport::AgentCursorOverlay);
+    }
+
+    /// The macOS Electron background `drag` result, exactly as
+    /// `platform-macos` returns it, keeps its trusted-input projection.
+    #[test]
+    fn electron_trusted_drag_keeps_its_trusted_input_projection() {
+        let record = ActionExecutionRecord::from_legacy(
+            "drag",
+            &serde_json::json!({"pid": 42, "window_id": 7}),
+            &serde_json::json!({
+                "path": "trusted",
+                "electron_route": "cdp",
+                "drag_intercepted": false,
+                "html5_drop": false,
+                "delivery_mode": "background",
+                "verified": false,
+                "effect": "unverifiable",
+            }),
+        )
+        .expect("an Electron trusted drag normalizes");
+        assert_eq!(
+            serde_json::to_value(record.public_result().unwrap()).unwrap(),
+            serde_json::json!({
+                "effect": "unverifiable",
+                "route": "trusted_input",
+                "delivery": {"mode": "background"},
+            })
+        );
+    }
+
     #[test]
     fn confirmed_rejects_debug_only_evidence() {
         let record = ActionExecutionRecord::builder(
@@ -1661,20 +1668,51 @@ mod tests {
         assert!(!rendered.contains("\"y\""));
     }
 
+    /// The verdict is the only signal a caller has for "did the app take the
+    /// value", so it has to reach the public result unchanged — and a stale
+    /// boolean spelling must not be read as a claim.
+    #[test]
+    fn legacy_commit_verdict_reaches_the_public_result() {
+        use cua_driver_contract::ActionCommit;
+        let args = serde_json::json!({ "pid": 42, "window_id": 77 });
+        for (raw, expected) in [
+            (
+                serde_json::json!("committed"),
+                Some(ActionCommit::Committed),
+            ),
+            (
+                serde_json::json!("not_committed"),
+                Some(ActionCommit::NotCommitted),
+            ),
+            (serde_json::json!("unproven"), Some(ActionCommit::Unproven)),
+            (serde_json::json!(true), None),
+            (serde_json::json!("yes"), None),
+        ] {
+            let structured = serde_json::json!({
+                "path": "key_events",
+                "verified": true,
+                "verify": "confirmed",
+                "effect": "confirmed",
+                "committed": raw,
+            });
+            let record = ActionExecutionRecord::from_legacy("set_value", &args, &structured)
+                .expect("legacy set_value should normalize");
+            assert_eq!(record.committed, expected, "{structured}");
+            assert_eq!(
+                record.public_result().expect("public result").committed,
+                expected
+            );
+        }
+    }
+
     #[test]
     fn legacy_pointer_and_key_acknowledgements_cannot_become_confirmed() {
         for tool in [
             "click",
-            "double_click",
-            "right_click",
             "scroll",
             "drag",
-            "mouse_drag",
             "parallel_mouse_drag",
-            "mouse_button_down",
-            "mouse_button_up",
             "press_key",
-            "hotkey",
         ] {
             let record = ActionExecutionRecord::from_legacy(
                 tool,
@@ -1743,8 +1781,8 @@ mod tests {
         // Linux MPX real-pointer click that opened a context menu: the popup
         // appearing is window-change evidence, so `confirmed` survives.
         let record = ActionExecutionRecord::from_legacy(
-            "right_click",
-            &serde_json::json!({"delivery_mode": "background"}),
+            "click",
+            &serde_json::json!({"delivery_mode": "background", "button":"right"}),
             &serde_json::json!({
                 "path": "mpx_pointer",
                 "verified": true,
@@ -1818,123 +1856,6 @@ mod tests {
                 "evidence": [{"kind": "value_readback"}],
             })
         );
-    }
-
-    #[test]
-    fn browser_pointer_routes_share_the_closed_action_contract() {
-        for (input_route, expected_route) in [
-            ("trusted", cua_driver_contract::ActionRoute::TrustedInput),
-            ("dom_event", cua_driver_contract::ActionRoute::Dom),
-        ] {
-            let args = serde_json::json!({
-                "session": "browser-test",
-                "target_id": "secret-target",
-                "tab_id": "secret-tab",
-                "action": "drag",
-                "ref": "secret-ref",
-                "destination_ref": "secret-destination",
-                "input_route": input_route,
-                "delivery_mode": "foreground",
-            });
-            let structured = serde_json::json!({
-                "status": "ok",
-                "route": input_route,
-                "target_id": "secret-target",
-                "tab_id": "secret-tab",
-                "ref": "secret-ref",
-                "destination_ref": "secret-destination",
-                "x": 10,
-                "y": 20,
-            });
-            let record = ActionExecutionRecord::from_legacy("browser_pointer", &args, &structured)
-                .expect("browser pointer action should normalize");
-            let public = record
-                .public_result()
-                .expect("browser pointer action should publish");
-            assert_eq!(
-                public.effect,
-                cua_driver_contract::ActionEffect::Unverifiable
-            );
-            assert_eq!(public.route, expected_route);
-            assert_eq!(
-                public.delivery.as_ref().map(|delivery| delivery.mode),
-                Some(cua_driver_contract::ActionDeliveryMode::Background)
-            );
-            let rendered = serde_json::to_string(&public).expect("serialize ActionResult");
-            for forbidden in [
-                "secret-target",
-                "secret-tab",
-                "secret-ref",
-                "secret-destination",
-                "\"x\"",
-                "\"y\"",
-            ] {
-                assert!(
-                    !rendered.contains(forbidden),
-                    "browser ActionResult leaked {forbidden}: {rendered}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn browser_refusals_and_partial_delivery_survive_projection() {
-        let refused = ActionExecutionRecord::from_legacy(
-            "browser_click",
-            &serde_json::json!({"input_route": "trusted"}),
-            &serde_json::json!({
-                "status": "refused",
-                "refusal": {
-                    "code": "browser_ref_stale",
-                    "message": "refresh browser state"
-                }
-            }),
-        )
-        .expect("browser refusal should normalize");
-        let refused = refused.public_result().expect("refusal should project");
-        assert_eq!(refused.effect, cua_driver_contract::ActionEffect::Refused);
-        assert!(refused.delivery.is_none());
-        assert_eq!(
-            refused.error,
-            Some(cua_driver_contract::ActionError {
-                code: "browser_ref_stale".into(),
-                hint: Some("refresh browser state".into()),
-            })
-        );
-        assert_eq!(
-            refused.escalation,
-            Some(cua_driver_contract::ActionEscalation {
-                target: cua_driver_contract::ActionEscalationTarget::Page,
-                reason: cua_driver_contract::ActionEscalationReason::RouteUnavailable,
-            })
-        );
-
-        let partial = ActionExecutionRecord::from_legacy(
-            "browser_type",
-            &serde_json::json!({}),
-            &serde_json::json!({
-                "status": "refused",
-                "refusal": {
-                    "code": "browser_input_incomplete",
-                    "message": "typing stopped",
-                    "detail": {
-                        "requested_chars": 4,
-                        "delivered_chars": 2
-                    }
-                }
-            }),
-        )
-        .expect("partial browser input should normalize");
-        let partial = partial.public_result().expect("partial should project");
-        assert_eq!(partial.effect, cua_driver_contract::ActionEffect::Partial);
-        assert_eq!(
-            partial
-                .delivery
-                .as_ref()
-                .and_then(|delivery| delivery.delivered_count),
-            Some(2)
-        );
-        assert!(partial.escalation.is_none());
     }
 
     #[test]
@@ -2028,10 +1949,10 @@ mod tests {
     fn legacy_partial_requires_an_explicit_delivered_count() {
         assert!(
             ActionExecutionRecord::from_legacy(
-                "browser_type",
+                "type_text",
                 &serde_json::json!({}),
                 &serde_json::json!({
-                    "route": "trusted",
+                    "path": "key_events",
                     "effect": "partial",
                     "chars": 3,
                     "requested_chars": 3,
@@ -2042,10 +1963,10 @@ mod tests {
         );
 
         let record = ActionExecutionRecord::from_legacy(
-            "browser_type",
+            "type_text",
             &serde_json::json!({}),
             &serde_json::json!({
-                "route": "trusted",
+                "path": "key_events",
                 "effect": "partial",
                 "requested_chars": 3,
                 "delivered_chars": 2,
@@ -2066,7 +1987,6 @@ mod tests {
             "post_message",
             "PostMessage",
             "SendInput",
-            "SetCursorPos",
             "atspi",
             "wayland_atspi",
             "x11_atspi",
@@ -2086,7 +2006,7 @@ mod tests {
             "cgevent_hid",
             "cgevent",
             "cgevent_fg",
-            "dom_event",
+            "appkit_activated",
             "trusted",
             "key_events",
             "key_events_fg",
@@ -2128,23 +2048,12 @@ mod tests {
     fn every_legacy_text_only_action_is_conservatively_unverifiable() {
         let tools = [
             "click",
-            "double_click",
-            "right_click",
             "scroll",
             "drag",
-            "mouse_drag",
             "parallel_mouse_drag",
-            "move_cursor",
-            "mouse_button_down",
-            "mouse_button_up",
             "type_text",
-            "type_text_chars",
             "press_key",
-            "hotkey",
             "set_value",
-            "browser_click",
-            "browser_pointer",
-            "browser_type",
         ];
 
         for tool in tools {

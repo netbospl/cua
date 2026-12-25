@@ -42,21 +42,27 @@ from cua_driver import (
     CursorReducedMotion,
     EndSessionInput,
     GetDesktopStateInput,
-    SetAgentCursorThemeInput,
+    CursorThemeSelection,
+    SetAgentCursorInput,
     StartSessionInput,
 )
 
 async def main() -> None:
     driver = CuaDriver.create()
     await driver.start_session(
-        StartSessionInput(session="demo", capture_scope=None, cursor_theme=None)
+        StartSessionInput(
+            session="demo", cursor_theme=None,
+            cursor_motion=None, cursor_badge=None,
+        )
     )
     try:
-        await driver.set_agent_cursor_theme(
-            SetAgentCursorThemeInput(
+        await driver.set_agent_cursor(
+            SetAgentCursorInput(
                 session="demo",
-                theme_id="cua.default",
-                reduced_motion=CursorReducedMotion.AUTO,
+                theme=CursorThemeSelection(
+                    theme_id="cua.default",
+                    reduced_motion=CursorReducedMotion.AUTO,
+                ),
             )
         )
         desktop = await driver.get_desktop_state(
@@ -82,7 +88,7 @@ end, or five minutes of inactivity. Use a named session when application code
 needs to configure or inspect that run explicitly.
 
 The agent cursor is session-owned and initializes on the first cursor-bearing
-action, including `move_cursor`. Its default theme and custom dotLottie
+action, including `click` with `ClickButton.NONE`. Its default theme and custom dotLottie
 authoring workflow are documented in
 [`docs/cursor-themes.md`](../docs/cursor-themes.md). Custom source is compiled
 and installed with the local CLI; SDK and MCP tools select only an installed
@@ -175,8 +181,11 @@ new connection. `wait_for_exit(connection.generation)` observes unexpected
 termination. Dropping the host closes its parent-liveness pipe and kills the
 child as a fallback, but orderly applications should still await `stop()`.
 
-For startup troubleshooting, construct the host with
-`EmbeddedCuaDriverHost.with_options()` and set `capture_stderr=True`. After a
+To start the daemon without the agent cursor overlay, construct the host with
+`EmbeddedCuaDriverHost.with_options()` and set `no_overlay=True`; the host then
+passes `--no-overlay` to the `serve` process it owns. The default is `False`.
+
+For startup troubleshooting, set `capture_stderr=True` on the same options. After a
 failed start, `last_diagnostics()` returns the generation-scoped final 65,536
 bytes, exit code, and truncation state; a successful start clears the previous
 diagnostics. Captured text is raw child stderr and can contain application data,

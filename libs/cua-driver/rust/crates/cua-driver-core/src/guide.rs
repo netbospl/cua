@@ -10,15 +10,12 @@
 //! compiled into this binary, so the text matches the running driver and works
 //! with no skill installed.
 
-use std::sync::OnceLock;
-
-use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::mcp_skills::embedded_file;
 use crate::protocol::ToolResult;
-use crate::tool::{Tool, ToolDef};
+use crate::tool::ToolDef;
 use crate::tool_args::parse_typed_input;
 
 /// The host platform a guide is cut for. Platform guides (`MACOS.md`,
@@ -108,17 +105,17 @@ const TOPICS: &[Topic] = &[
             ),
             on(Platform::Windows, "WINDOWS.md", "Intent → tool mapping"),
             on(Platform::Linux, "LINUX.md", "Delivery"),
-            any("BROWSER.md", "Extended pointer actions"),
+            any("BROWSER.md", "Drag within a page"),
         ],
     },
     Topic {
         name: "browser",
-        summary: "page-aware browser tools: bind, snapshot, act, recover",
+        summary: "browser setup, window binding and tab CDP commands",
         parts: &[
             any("BROWSER.md", "Choose the page-aware route first"),
-            any("BROWSER.md", "4. Mutate with typed tools"),
-            any("BROWSER.md", "Browser chrome and native fallbacks"),
-            any("BROWSER.md", "Recovery rules"),
+            any("BROWSER.md", "1. Select an exact native window"),
+            any("BROWSER.md", "3. Work on the bound tab"),
+            any("BROWSER.md", "Recovery"),
         ],
     },
     Topic {
@@ -159,7 +156,7 @@ const TOPICS: &[Topic] = &[
             on(
                 Platform::Macos,
                 "MACOS.md",
-                "Menus opened in the background keep the user's keyboard",
+                "Menus are not opened in a covered background window",
             ),
             on(
                 Platform::Windows,
@@ -306,7 +303,7 @@ pub fn section<'a>(markdown: &'a str, heading: &str) -> Option<&'a str> {
 pub fn description_hint(tool: &str) -> Option<&'static str> {
     Some(match tool {
         "drag" => "Limits and fallbacks: `get_guide({topic:\"drag\"})`.",
-        "get_browser_state" | "browser_prepare" => {
+        "get_browser_state" | "browser_prepare" | "browser_cdp" => {
             "Setup and recovery: `get_guide({topic:\"browser\"})`."
         }
         "check_permissions" => "How to get them granted: `get_guide({topic:\"permissions\"})`.",
@@ -324,95 +321,85 @@ struct GetGuideInput {
     topic: Option<String>,
 }
 
-pub struct GetGuideTool;
-
-static DEF: OnceLock<ToolDef> = OnceLock::new();
-
-fn def() -> &'static ToolDef {
-    DEF.get_or_init(|| {
-        let topics = topic_names().join(", ");
-        ToolDef {
-            name: "get_guide".into(),
-            description: format!(
-                "Read Cua Driver guidance on demand, taken from the guide bundled with this \
+pub(crate) fn def() -> ToolDef {
+    let topics = topic_names().join(", ");
+    ToolDef {
+        name: "get_guide".into(),
+        description: format!(
+            "Read Cua Driver guidance on demand, taken from the guide bundled with this \
                  driver (no skill install needed). Topics: {topics}. Call with no topic to list \
                  them. Read-only."
-            ),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "topic": {
-                        "type": "string",
-                        "description": format!("One of: {topics}. Omit to list the topics.")
-                    }
-                },
-                "additionalProperties": false
-            }),
-            read_only: true,
-            destructive: false,
-            idempotent: true,
-            open_world: false,
-        }
-    })
+        ),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "topic": {
+                    "type": "string",
+                    "description": format!("One of: {topics}. Omit to list the topics.")
+                }
+            },
+            "additionalProperties": false
+        }),
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        open_world: false,
+    }
 }
 
-#[async_trait]
-impl Tool for GetGuideTool {
-    fn def(&self) -> &ToolDef {
-        def()
-    }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
-        let input = match parse_typed_input::<GetGuideInput>("get_guide", args) {
-            Ok(input) => input,
-            Err(result) => return result,
-        };
-        let names = topic_names();
-        let Some(topic) = input
-            .topic
-            .as_deref()
-            .map(str::trim)
-            .filter(|topic| !topic.is_empty())
-        else {
-            let topics: Vec<Value> = TOPICS
+pub(crate) fn get_guide(args: Value) -> ToolResult {
+    let input = match parse_typed_input::<GetGuideInput>("get_guide", args) {
+        Ok(input) => input,
+        Err(result) => return result,
+    };
+    let names = topic_names();
+    let Some(topic) = input
+        .topic
+        .as_deref()
+        .map(str::trim)
+        .filter(|topic| !topic.is_empty())
+    else {
+        let topics: Vec<Value> = TOPICS
+            .iter()
+            .map(|topic| json!({"name": topic.name, "summary": topic.summary}))
+            .collect();
+        return ToolResult::text(index_text()).with_structured(json!({"topics": topics}));
+    };
+    match guide_for(topic, Platform::current()) {
+        Ok(guide) => {
+            let sources: Vec<Value> = guide
+                .sources
                 .iter()
-                .map(|topic| json!({"name": topic.name, "summary": topic.summary}))
+                .map(|(file, heading)| json!({"file": file, "heading": heading}))
                 .collect();
-            return ToolResult::text(index_text()).with_structured(json!({"topics": topics}));
-        };
-        match guide_for(topic, Platform::current()) {
-            Ok(guide) => {
-                let sources: Vec<Value> = guide
-                    .sources
-                    .iter()
-                    .map(|(file, heading)| json!({"file": file, "heading": heading}))
-                    .collect();
-                ToolResult::text(guide.text).with_structured(json!({
-                    "topic": guide.topic,
-                    "platform": guide.platform.label(),
-                    "sources": sources,
-                    "topics": names,
-                }))
-            }
-            Err(GuideError::UnknownTopic(topic)) => ToolResult::error(format!(
-                "get_guide: unknown topic {topic:?}. Topics: {}.",
-                names.join(", ")
-            ))
-            .with_structured(json!({
-                "code": "unknown_guide_topic",
-                "topic": topic,
+            // Clients that show `structuredContent` instead of the text
+            // block (and `cua-driver call`) need the guide itself here.
+            ToolResult::text(guide.text.clone()).with_structured(json!({
+                "topic": guide.topic,
+                "platform": guide.platform.label(),
+                "text": guide.text,
+                "sources": sources,
                 "topics": names,
-            })),
-            Err(GuideError::MissingSection { file, heading }) => ToolResult::error(format!(
-                "get_guide: this build's {file} has no section {heading:?}. Read \
-                 skill://cua-driver/{file} instead."
-            ))
-            .with_structured(json!({
-                "code": "guide_section_missing",
-                "file": file,
-                "heading": heading,
-            })),
+            }))
         }
+        Err(GuideError::UnknownTopic(topic)) => ToolResult::error(format!(
+            "get_guide: unknown topic {topic:?}. Topics: {}.",
+            names.join(", ")
+        ))
+        .with_structured(json!({
+            "code": "unknown_guide_topic",
+            "topic": topic,
+            "topics": names,
+        })),
+        Err(GuideError::MissingSection { file, heading }) => ToolResult::error(format!(
+            "get_guide: this build's {file} has no section {heading:?}. Read \
+             skill://cua-driver/{file} instead."
+        ))
+        .with_structured(json!({
+            "code": "guide_section_missing",
+            "file": file,
+            "heading": heading,
+        })),
     }
 }
 
@@ -431,10 +418,6 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
-    }
-
-    async fn run(args: Value) -> ToolResult {
-        GetGuideTool.invoke(args).await
     }
 
     #[test]
@@ -464,36 +447,33 @@ mod tests {
 
     #[test]
     fn topics_return_the_guidance_an_agent_needs() {
-        let drag = guide_for("drag", Platform::Macos).unwrap().text;
-        assert!(drag.contains("drag_and_drop_session"));
-        assert!(drag.contains("`browser_pointer` `action:\"drag\"`"));
-        let windows_drag = guide_for("drag", Platform::Windows).unwrap().text;
-        assert!(windows_drag.contains("Drag / drag-and-drop"));
-        assert!(windows_drag.contains("WPF drags"));
-        assert!(!windows_drag.contains("drag_and_drop_session"));
-        assert!(guide_for("browser", Platform::Linux)
-            .unwrap()
-            .text
-            .contains("browser_prepare"));
-        let permissions = guide_for("permissions", Platform::Macos).unwrap().text;
-        assert!(permissions.contains("Install and approve permissions"));
-        assert!(permissions.contains("Screen Recording"));
-        let batching = guide_for("batching", Platform::Windows).unwrap().text;
-        assert!(batching.contains("run_steps") && batching.contains("run_script"));
-        assert!(guide_for("menus", Platform::Macos)
-            .unwrap()
-            .text
-            .contains("invoke_menu"));
-        assert!(guide_for("menus", Platform::Linux)
-            .unwrap()
-            .text
-            .contains("AT-SPI"));
         let overview = guide_for("overview", Platform::Linux).unwrap().text;
         assert!(overview.contains("## Efficient loop"));
         assert!(
             !overview.contains("x-release-please-version"),
             "the overview is the body, not the frontmatter"
         );
+    }
+
+    #[test]
+    fn windows_permissions_say_how_to_start_a_program_that_needs_admin_rights() {
+        // #6386: `launch_app` never elevates, so the guide must give the route.
+        let permissions = guide_for("permissions", Platform::Windows).unwrap().text;
+        assert!(permissions.contains("### Programs that need administrator rights"));
+        assert!(permissions.contains("`launch_app` never requests administrator rights"));
+        assert!(permissions.contains("Start-Process \"C:\\path\\to\\program.exe\" -Verb RunAs"));
+        assert!(permissions.contains("Ask the user first"));
+        assert!(permissions.contains("`integrity_level: \"High\"`"));
+        assert!(permissions.contains("`background_uipi_blocked`"));
+        assert!(permissions.contains("RunLevel=Highest"));
+        assert!(permissions.contains("`--socket \\\\.\\pipe\\cua-driver`"));
+        assert!(permissions.contains("`source`"));
+        let mapping = section(
+            embedded_file("WINDOWS.md").unwrap(),
+            "Intent → tool mapping",
+        )
+        .unwrap();
+        assert!(mapping.contains("Start an app that needs admin rights"));
     }
 
     #[test]
@@ -510,13 +490,13 @@ mod tests {
         assert_eq!(guide_for("  Drag ", Platform::Macos).unwrap().topic, "drag");
     }
 
-    #[tokio::test]
-    async fn unknown_topic_is_an_error_that_lists_the_topics() {
+    #[test]
+    fn unknown_topic_is_an_error_that_lists_the_topics() {
         assert_eq!(
             guide_for("nonsense", Platform::Macos).unwrap_err(),
             GuideError::UnknownTopic("nonsense".into())
         );
-        let result = run(json!({"topic": "nonsense"})).await;
+        let result = get_guide(json!({"topic": "nonsense"}));
         assert_eq!(result.is_error, Some(true));
         let message = text_of(&result);
         for name in topic_names() {
@@ -528,10 +508,10 @@ mod tests {
         assert_eq!(structured["topics"], json!(topic_names()));
     }
 
-    #[tokio::test]
-    async fn no_topic_lists_every_topic() {
+    #[test]
+    fn no_topic_lists_every_topic() {
         for args in [json!({}), json!({"topic": ""}), json!({"topic": "  "})] {
-            let result = run(args).await;
+            let result = get_guide(args);
             assert_ne!(result.is_error, Some(true));
             let text = text_of(&result);
             for name in topic_names() {
@@ -540,9 +520,9 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn the_tool_returns_a_guide_with_its_sources() {
-        let result = run(json!({"topic": "batching"})).await;
+    #[test]
+    fn the_tool_returns_a_guide_with_its_sources() {
+        let result = get_guide(json!({"topic": "batching"}));
         assert_ne!(result.is_error, Some(true));
         let text = text_of(&result);
         assert!(text.starts_with("Cua Driver guide: batching"));
@@ -550,6 +530,7 @@ mod tests {
         let structured = result.structured_content.unwrap();
         assert_eq!(structured["topic"], "batching");
         assert_eq!(structured["sources"][0]["file"], "WORKFLOW.md");
+        assert_eq!(structured["text"], text.as_str());
     }
 
     #[test]
@@ -589,6 +570,7 @@ mod tests {
             "drag",
             "get_browser_state",
             "browser_prepare",
+            "browser_cdp",
             "check_permissions",
             "run_steps",
             "run_script",

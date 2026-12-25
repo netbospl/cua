@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 fn main() {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Gdi::*;
     use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
     use windows::Win32::UI::WindowsAndMessaging::*;
@@ -49,11 +48,11 @@ fn main() {
     );
     req(
         &mut pipe,
-        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"set_agent_cursor_enabled","arguments":{"enabled":true}}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"set_agent_cursor","arguments":{"session":"overlay","enabled":true}}}"#,
     );
     req(
         &mut pipe,
-        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"move_cursor","arguments":{"x":700.0,"y":500.0}}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"click","arguments":{"button":"none","session":"overlay","x":700.0,"y":500.0}}}"#,
     );
 
     std::thread::sleep(Duration::from_millis(1500));
@@ -87,10 +86,10 @@ fn main() {
 
     // PrintWindow capture.
     unsafe {
-        let screen_dc = GetDC(HWND::default());
-        let mem_dc = CreateCompatibleDC(screen_dc);
+        let screen_dc = GetDC(None);
+        let mem_dc = CreateCompatibleDC(Some(screen_dc));
         let bitmap = CreateCompatibleBitmap(screen_dc, w, h);
-        let old = SelectObject(mem_dc, bitmap);
+        let old = SelectObject(mem_dc, bitmap.into());
         // PW_RENDERFULLCONTENT = 0x2 — needed for layered windows
         let ok = PrintWindow(hwnd, mem_dc, PRINT_WINDOW_FLAGS(0x2));
         println!("PrintWindow returned: {}", ok.as_bool());
@@ -153,9 +152,9 @@ fn main() {
         }
 
         SelectObject(mem_dc, old);
-        let _ = DeleteObject(bitmap);
+        let _ = DeleteObject(bitmap.into());
         let _ = DeleteDC(mem_dc);
-        ReleaseDC(HWND::default(), screen_dc);
+        ReleaseDC(None, screen_dc);
     }
 }
 

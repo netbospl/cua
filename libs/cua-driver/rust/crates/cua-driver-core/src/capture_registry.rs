@@ -516,7 +516,34 @@ impl CaptureLookupError {
     }
 }
 
+/// Recovery hint for a capture the caller's session cannot see. Captures
+/// belong to the session that took them, an unnamed one-shot CLI call's
+/// session ends with that call, and an admitted action spends its capture.
+pub const CAPTURE_SESSION_HINT: &str =
+    "Captures belong to the session that took them, and an unnamed one-shot CLI call's \
+     session ends with that call, so pass the same \"session\" label to the capture read and \
+     to this call. If both already share a label, take a fresh capture in that session.";
+
+impl CaptureLookupError {
+    /// Session recovery hint for misses a missing or mismatched `session`
+    /// label explains; `None` when the session cannot be the cause.
+    pub const fn session_hint(&self) -> Option<&'static str> {
+        match self {
+            Self::Unknown | Self::GenerationMismatch => Some(CAPTURE_SESSION_HINT),
+            Self::Expired | Self::TargetMismatch => None,
+        }
+    }
+}
+
 impl CaptureActionError {
+    /// Session recovery hint, when the refusal is a session-explained miss.
+    pub const fn session_hint(&self) -> Option<&'static str> {
+        match self {
+            Self::Lookup(lookup) => lookup.session_hint(),
+            _ => None,
+        }
+    }
+
     /// Stable structured `code` reported by every platform adapter when
     /// capture-bound action admission refuses. Adapters must not remap it.
     pub const fn wire_code(&self) -> &'static str {
@@ -538,6 +565,13 @@ pub fn admission_error_code(error: &anyhow::Error) -> &'static str {
     error
         .downcast_ref::<CaptureActionError>()
         .map_or(CAPTURE_ACTION_REFUSED_CODE, CaptureActionError::wire_code)
+}
+
+/// Session recovery hint for an adapter's admission failure, if any.
+pub fn admission_session_hint(error: &anyhow::Error) -> Option<&'static str> {
+    error
+        .downcast_ref::<CaptureActionError>()
+        .and_then(CaptureActionError::session_hint)
 }
 
 #[derive(Clone)]
@@ -993,18 +1027,13 @@ impl CaptureService {
         self.binding(session_id, generation)
     }
 
-    /// Resolve trusted runtime arguments after the dispatch boundary has
-    /// replaced the public session label with `_session_id`.
-    pub fn binding_from_args(
+    /// The current binding of the runtime session (`_session_id`) that the
+    /// dispatch boundary put on a call. A public label is not a binding.
+    pub fn session_binding(
         &self,
-        args: &serde_json::Value,
+        session: Option<&str>,
     ) -> Result<CaptureBinding, CaptureStoreError> {
-        let session_id = args
-            .get("_session_id")
-            .and_then(serde_json::Value::as_str)
-            .filter(|value| !value.trim().is_empty())
-            .ok_or(CaptureStoreError::InvalidBinding)?;
-        self.current_binding(Arc::<str>::from(session_id))
+        self.current_binding(session.ok_or(CaptureStoreError::InvalidBinding)?)
     }
 
     pub fn publish(&self, publication: CapturePublication) -> Result<CaptureId, CaptureStoreError> {
@@ -1067,7 +1096,7 @@ impl CaptureService {
             Ok(id) => id,
             Err(error) => return Some(error.wire_code()),
         };
-        let Ok(binding) = self.binding_from_args(args) else {
+        let Ok(binding) = self.session_binding(args["_session_id"].as_str()) else {
             return Some("capture_binding_failed");
         };
         self.registry
@@ -1989,20 +2018,18 @@ mod tests {
     #[test]
     fn service_owns_session_generation_and_advances_it_on_retirement() {
         let service = CaptureService::new(config(4, 10_000)).unwrap();
-        let first = service
-            .binding_from_args(&serde_json::json!({"_session_id": "runtime/session-a"}))
-            .unwrap();
+        let first = service.session_binding(Some("runtime/session-a")).unwrap();
         assert_eq!(first.session_generation(), 1);
         assert_eq!(service.retire_session_id("runtime/session-a"), 0);
         let second = service.current_binding("runtime/session-a").unwrap();
         assert_eq!(second.session_generation(), 2);
         assert_eq!(first.runtime_generation(), second.runtime_generation());
-        assert_eq!(
-            service
-                .binding_from_args(&serde_json::json!({"session": "public-forgery"}))
-                .unwrap_err(),
-            CaptureStoreError::InvalidBinding
-        );
+        for missing in [None, Some(" ")] {
+            assert_eq!(
+                service.session_binding(missing).unwrap_err(),
+                CaptureStoreError::InvalidBinding
+            );
+        }
     }
 
     #[test]
@@ -2042,6 +2069,33 @@ mod tests {
                 .unwrap()
                 .session_generation(),
             1
+        );
+    }
+
+    #[test]
+    fn session_explained_capture_misses_carry_the_session_hint() {
+        for (error, hinted) in [
+            (CaptureLookupError::Unknown, true),
+            (CaptureLookupError::GenerationMismatch, true),
+            (CaptureLookupError::Expired, false),
+            (CaptureLookupError::TargetMismatch, false),
+        ] {
+            let expected = hinted.then_some(CAPTURE_SESSION_HINT);
+            assert_eq!(error.session_hint(), expected);
+            assert_eq!(
+                admission_session_hint(&anyhow::Error::new(CaptureActionError::Lookup(error))),
+                expected
+            );
+        }
+        assert_eq!(
+            admission_session_hint(&anyhow::Error::new(
+                CaptureActionError::InvalidScreenshotPoint
+            )),
+            None
+        );
+        assert_eq!(
+            admission_session_hint(&anyhow::Error::new(CaptureIdParseError::InvalidFormat)),
+            None
         );
     }
 
@@ -2095,7 +2149,9 @@ mod tests {
         let clock = Arc::new(ManualClock::default());
         let service = CaptureService::with_clock(config(4, 10_000), clock.clone()).unwrap();
         let args = serde_json::json!({"_session_id": "predict"});
-        let binding = service.binding_from_args(&args).unwrap();
+        let binding = service
+            .session_binding(args["_session_id"].as_str())
+            .unwrap();
         let publish = || {
             service
                 .publish(CapturePublication {

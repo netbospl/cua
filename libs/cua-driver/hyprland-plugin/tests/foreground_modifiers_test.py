@@ -75,11 +75,13 @@ struct SeatManager {
     std::shared_ptr<Seat> seat;
     auto seatResourceForClient(int) { return seat; }
     void setPointerFocus(std::shared_ptr<Root> root, Vector2D) { m_state.pointerFocus = root; }
-} manager, *g_pSeatManager = &manager;
+} manager;
+SeatManager* seat_manager() { return &manager; }
 struct InputManager {
     std::vector<std::shared_ptr<Keyboard>> m_keyboards;
     bool shouldIgnoreVirtualKeyboard(const std::shared_ptr<Keyboard>&) { return false; }
-} input, *g_pInputManager = &input;
+} input;
+InputManager* input_manager() { return &input; }
 namespace Desktop {
 constexpr int FOCUS_REASON_OTHER = 0;
 struct Focus {
@@ -95,6 +97,7 @@ struct Focus {
 auto focusState() { return &focus; }
 }
 namespace Pointer { struct Manager { void warpTo(Vector2D) {} } pointer; auto mgr() { return &pointer; } }
+void warp_pointer(Vector2D position) { Pointer::mgr()->warpTo(position); }
 struct Client {
     InputRoute route = InputRoute::primary_foreground;
     bool dead = false, foreground_attempted = false;

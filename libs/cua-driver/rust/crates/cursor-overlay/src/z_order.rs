@@ -26,13 +26,56 @@
 //!   transition through that band when required to defeat a foreground lock,
 //!   provided the operation ends in the ordinary band.
 //!
-//! - `wid` no longer maps to a live window — fall back to the `None`
-//!   behaviour for this tick. Do not error; the next tick may have a
-//!   new target.
+//! - `wid` no longer maps to a live on-screen window (the action closed or
+//!   hid it): keep the overlay's current stacking for this tick, because the
+//!   `None` behaviour would lift the cursor above the user's foreground
+//!   windows. Do not error; the next tick may have a new target.
+//!   Platform limitation: only macOS does this today. Windows and X11 still
+//!   fall back to the `None` behaviour for a destroyed target, so on those
+//!   platforms a closed target raises the overlay to the top of the normal
+//!   band on each reassertion until an action names a new target. They treat
+//!   a hidden but still existing target as live and keep pinning above it.
 //!
 //! - Implementations must be cheap and idempotent. `reassert` is called
 //!   on every render tick; doing redundant work is acceptable, but
 //!   side effects (focus changes, activations, animations) are not.
+
+use std::time::{Duration, Instant};
+
+/// The slot a renderer last put its overlay in, and when. Restacking is not a
+/// pixel change, so a renderer asks on frames that paint nothing too.
+#[derive(Debug, Default)]
+pub struct PinSlot {
+    target: Option<u64>,
+    asserted: Option<Instant>,
+}
+
+impl PinSlot {
+    /// Whether to put the overlay above `target` now: at once when it is a new
+    /// target or `now_needed`, otherwise once `period` has passed since the last
+    /// time, if the overlay may have left its slot.
+    pub fn due(
+        &mut self,
+        target: Option<u64>,
+        now: Instant,
+        period: Duration,
+        now_needed: bool,
+        may_have_left: impl FnOnce() -> bool,
+    ) -> bool {
+        let moved = std::mem::replace(&mut self.target, target) != target;
+        let late = self.asserted.is_none_or(|at| now >= at + period);
+        let due = moved || now_needed || (late && may_have_left());
+        if due {
+            self.asserted = Some(now);
+        }
+        due
+    }
+
+    /// When a renderer that parks has to ask again.
+    pub fn next(&self, now: Instant, period: Duration) -> Instant {
+        self.asserted.map_or(now, |at| at + period)
+    }
+}
 
 /// Keeps the overlay window at z+1 of `target`.
 ///
@@ -49,4 +92,35 @@ pub trait ZOrderEnforcer {
     ///
     /// Called from the platform render thread on every tick.
     fn reassert(&self, target: Option<u64>);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_target_is_followed_at_once_and_a_kept_one_once_per_period() {
+        let (start, period) = (Instant::now(), Duration::from_millis(80));
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut slot = PinSlot::default();
+        assert_eq!(slot.next(start, period), start);
+        assert!(!slot.due(None, at(0), period, false, || false));
+        assert!(slot.due(Some(7), at(0), period, false, || false));
+        assert_eq!(slot.next(start, period), at(80));
+        for (target, ms, needed, left, due) in [
+            (Some(7), 40, false, true, false),
+            (Some(7), 80, false, false, false),
+            (Some(7), 90, false, true, true),
+            (Some(7), 100, false, true, false),
+            (Some(7), 101, true, false, true),
+            (Some(9), 102, false, false, true),
+            (None, 103, false, false, true),
+        ] {
+            assert_eq!(
+                slot.due(target, at(ms), period, needed, || left),
+                due,
+                "{target:?} at {ms} ms"
+            );
+        }
+    }
 }

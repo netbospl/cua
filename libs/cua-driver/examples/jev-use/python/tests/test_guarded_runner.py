@@ -62,45 +62,45 @@ class FixtureSession:
                 ]
             }
         elif name == "get_browser_state":
-            if args.get("snapshot_format") == "semantic_v2":
+            data = {"target_id": "target", "tabs": [{"tab_id": "tab"}]}
+        elif name == "browser_cdp":
+            method = args["method"]
+            params = args["params"]
+            if method in ("Page.navigate", "Runtime.releaseObjectGroup"):
+                data = {"result": {}}
+            elif method == "Runtime.evaluate":
                 self.semantic_observations += 1
-            refs = [
-                {
-                    "role": "textbox",
-                    "name": "verification value",
-                    "ref": "p2:0",
-                    "value": self.value,
-                },
-                {"role": "button", "name": "Submit", "ref": "p2:1" if self.value else "p1:1"},
-            ]
-            if self.duplicate_submit_once and self.semantic_observations == 2:
-                refs.append({"role": "button", "name": "Submit", "ref": "p2:2"})
-            data = {
-                "target_id": "target",
-                "tabs": [{"tab_id": "tab"}],
-                "tab_id": "tab",
-                "refs": refs,
-            }
-        elif name == "browser_type":
-            self.value = args["text"]
-            self.mutations.append(name)
-            data = {}
-        elif name == "browser_click":
-            self.mutations.append(name)
-            with urlopen(
-                Request(self.url + "submit", data=urlencode({"value": self.value}).encode()),
-                timeout=2,
-            ):
-                pass
-            data = {}
-        else:
-            self.assert_navigation(name)
-            data = {}
-        return SimpleNamespace(isError=False, structuredContent=data)
+                data = {"result": {"result": {"objectId": "controls"}}}
+            elif method == "Runtime.getProperties":
 
-    @staticmethod
-    def assert_navigation(name):
-        assert name == "browser_navigate", name
+                def node(name, handle):
+                    return {"name": name, "value": {"subtype": "node", "objectId": handle}}
+
+                props = [
+                    node("field", "p1:0"),
+                    {"name": "value", "value": {"value": self.value}},
+                    node("submit0", "p2:1" if self.value else "p1:1"),
+                ]
+                if self.duplicate_submit_once and self.semantic_observations == 2:
+                    props.append(node("submit1", "p2:2"))
+                data = {"result": {"result": props}}
+            else:
+                assert method == "Runtime.callFunctionOn"
+                self.mutations.append(params["objectId"])
+                if params["arguments"]:
+                    self.value = params["arguments"][0]["value"]
+                else:
+                    with urlopen(
+                        Request(
+                            self.url + "submit", data=urlencode({"value": self.value}).encode()
+                        ),
+                        timeout=2,
+                    ):
+                        pass
+                data = {"result": {}}
+        else:
+            raise AssertionError(name)
+        return SimpleNamespace(isError=False, structuredContent=data)
 
 
 class GuardedRunnerTest(unittest.TestCase):
@@ -114,6 +114,8 @@ class GuardedRunnerTest(unittest.TestCase):
         no_choice=False,
         reobserve=False,
         action_failure=False,
+        provider="mock",
+        s1_requests=None,
         expected="verified",
     ):
         token = "private-field-canary-4316"
@@ -124,7 +126,7 @@ class GuardedRunnerTest(unittest.TestCase):
                 fixture_url=url,
                 max_steps=4,
                 log=str(Path(directory) / "run.jsonl"),
-                provider="mock",
+                provider=provider,
                 guarded_completion=guarded,
                 visual_observation="off",
                 dry_run=False,
@@ -133,7 +135,10 @@ class GuardedRunnerTest(unittest.TestCase):
                 original_call = session.call_tool
 
                 async def call(name, args):
-                    if name == "browser_click":
+                    if (
+                        args.get("method") == "Runtime.callFunctionOn"
+                        and not args["params"]["arguments"]
+                    ):
                         raise RuntimeError(token)
                     return await original_call(name, args)
 
@@ -159,11 +164,26 @@ class GuardedRunnerTest(unittest.TestCase):
                         return "reobserve", 1.0, {"reobserve": 1.0}
                 return original_choose(*values)
 
+            # S1 answers like the mock, through the counted provider patch.
+            decided_from = None
+            original_request = run.browser_decision_request
+
+            def build_request(*values):
+                nonlocal decided_from
+                decided_from = values
+                return original_request(*values)
+
+            def choose_s1(request):
+                s1_requests.append(request)
+                return run.choose_mock_for_task(*decided_from)
+
             with (
                 patch.object(run, "stdio_client", transport),
                 patch.object(run, "ClientSession", return_value=session),
                 patch.object(run, "plan_guarded_completion", side_effect=plan),
                 patch.object(run, "choose_mock_for_task", side_effect=choose) as provider,
+                patch.object(run, "browser_decision_request", side_effect=build_request),
+                patch.object(run, "choose_s1_service", side_effect=choose_s1),
                 contextlib.redirect_stdout(io.StringIO()),
             ):
                 self.assertEqual(asyncio.run(run.run(args)), expected)
@@ -179,7 +199,7 @@ class GuardedRunnerTest(unittest.TestCase):
         events, calls, mutations = self.execute()
         steps = [event for event in events if event["event"] == "step"]
         self.assertEqual(calls, 1)
-        self.assertEqual(mutations, ["browser_type", "browser_click"])
+        self.assertEqual(mutations, ["p1:0", "p2:1"])
         self.assertNotIn("guarded_completion", steps[0])
         self.assertEqual(
             [step["decision_route"] for step in steps], ["provider", "guarded-completion"]
@@ -190,8 +210,7 @@ class GuardedRunnerTest(unittest.TestCase):
             proof,
             {
                 "status": "accepted",
-                "prior_ref": "p1:1",
-                "fresh_ref": "p2:1",
+                "fresh_handle": True,
                 "verification_field": "contains_required_token",
                 "submit_matches": 1,
                 "session": proof["session"],
@@ -217,7 +236,7 @@ class GuardedRunnerTest(unittest.TestCase):
         events, calls, mutations = self.execute(duplicate_submit_once=True)
         steps = [event for event in events if event["event"] == "step"]
         self.assertEqual(calls, 2)
-        self.assertEqual(mutations, ["browser_type", "browser_click"])
+        self.assertEqual(mutations, ["p1:0", "p2:1"])
         self.assertEqual([step["decision_route"] for step in steps], ["provider", "provider"])
         self.assertNotIn("guarded_completion", steps[0])
         self.assertEqual(
@@ -239,6 +258,7 @@ class GuardedRunnerTest(unittest.TestCase):
                 "step": 2,
                 "phase": "provider",
                 "decision_route": "provider",
+                "backend": "mock",
                 "error": "RuntimeError",
                 "guarded_completion": {"status": "declined", "reason": "session_mismatch"},
                 "visual": {"status": "skipped", "reason": "disabled"},
@@ -277,3 +297,45 @@ class GuardedRunnerTest(unittest.TestCase):
         events, calls, _ = self.execute(guarded=False)
         self.assertEqual(calls, 2)
         self.assertTrue(all("guarded_completion" not in event for event in events))
+
+    def test_every_decision_record_names_the_backend_that_decided(self):
+        events, _, _ = self.execute()
+        steps = [event for event in events if event["event"] == "step"]
+        self.assertEqual(
+            [(step["decision_route"], step["backend"]) for step in steps],
+            [("provider", "mock"), ("guarded-completion", None)],
+        )
+
+    def test_default_off_provider_failure_logs_unknown_before_any_action(self):
+        events, _, mutations = self.execute(
+            guarded=False, provider_failure=True, expected="unknown"
+        )
+        self.assertEqual(mutations, ["p1:0"])
+        self.assertEqual(
+            events[-1],
+            {
+                "event": "outcome",
+                "outcome": "unknown",
+                "step": 2,
+                "phase": "provider",
+                "decision_route": "provider",
+                "backend": "mock",
+                "error": "RuntimeError",
+                "visual": {"status": "skipped", "reason": "disabled"},
+            },
+        )
+
+    def test_s1_receives_only_the_bounded_request(self):
+        requests = []
+        events, calls, _ = self.execute(guarded=False, provider="s1", s1_requests=requests)
+        self.assertEqual(calls, 2)
+        self.assertEqual(len(requests), 2)
+        for request in requests:
+            self.assertEqual(request["schema"], "cua.jev_choice_request_v1")
+            wire = json.dumps(request)
+            self.assertNotIn("private-field-canary-4316", wire)
+            self.assertNotIn("arguments", wire)
+            self.assertNotIn("browser_cdp", wire)
+        steps = [event for event in events if event["event"] == "step"]
+        self.assertEqual([step["backend"] for step in steps], ["s1", "s1"])
+        self.assertEqual(events[-1], {"event": "outcome", "outcome": "verified"})

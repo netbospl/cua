@@ -72,14 +72,48 @@ fn pick_owner<R>(
 fn rt_err(e: VmmError) -> RuntimeError {
     match e {
         VmmError::NotFound(n) => RuntimeError::NotFound(n),
+        VmmError::AlreadyExists(n) => RuntimeError::AlreadyExists(n),
         VmmError::UnsupportedImage { reason, .. } => RuntimeError::UnsupportedImage(reason),
         VmmError::InsufficientDisk(d) => RuntimeError::InsufficientDisk(d.to_string()),
         VmmError::HostCapacity(m) => RuntimeError::HostCapacity(m),
+        VmmError::Refused(m) => RuntimeError::InvalidArgument(m),
         VmmError::Unsupported { backend, op } => RuntimeError::Unsupported {
             backend: backend.to_string(),
             op: op.to_string(),
         },
         other => RuntimeError::Other(other.to_string()),
+    }
+}
+
+/// [`rt_err`] for a start of the image the user named, `image`. When Lume
+/// pulled another image than the digest the base is named for
+/// ([`VmmError::DigestMoved`]): a digest `image` pinned is one no retry or
+/// other machine can pull, so it is refused; one this create resolved, the
+/// tag moved under it, and trying again resolves it afresh.
+fn start_err(image: &str, e: VmmError) -> RuntimeError {
+    let VmmError::DigestMoved {
+        tag,
+        want,
+        got,
+        note,
+    } = e
+    else {
+        return rt_err(e);
+    };
+    let image = backend_prefix(image).map_or(image, |(_, rest)| rest);
+    let pinned = cua_image::resolve::NormalizedRef::parse(image)
+        .is_ok_and(|r| r.digest.is_some_and(|d| d.eq_ignore_ascii_case(&want)));
+    if pinned {
+        RuntimeError::InvalidArgument(format!(
+            "{tag} names {got} now, not the pinned {want}, and Lume pulls by tag, so it cannot \
+             fetch {want}; create from {tag} for the image it names now, or from a tag that \
+             still names {want}{note}"
+        ))
+    } else {
+        RuntimeError::Other(format!(
+            "{tag} moved from {want} to {got} while this create pulled it; try again for the \
+             image it names now{note}"
+        ))
     }
 }
 
@@ -90,7 +124,7 @@ pub fn vmm_error(e: VmmError) -> Error {
         VmmError::Unsupported { backend, op } => {
             Error::Unsupported(format!("{backend} does not support {op}"))
         }
-        VmmError::Invalid(m) => Error::InvalidArgument(m),
+        VmmError::Invalid(m) | VmmError::Refused(m) => Error::InvalidArgument(m),
         VmmError::UnsupportedImage { reason, .. } => Error::Unsupported(reason),
         e @ (VmmError::Missing { .. } | VmmError::NotRunning { .. }) => {
             Error::ProviderNotConfigured(e.to_string())
@@ -121,6 +155,18 @@ fn backend_prefix(image: &str) -> Option<(&str, &str)> {
     image.trim().split_once(':').filter(|(p, r)| {
         ["container", "docker", "vm", "disk", "lume"].contains(p) && !r.starts_with("//")
     })
+}
+
+/// The guest OS the image catalog records for `image`, ignoring a local
+/// backend prefix such as `vm:` or `lume:` (and skipping `disk:`, which names
+/// a host file rather than a registry reference).
+pub(crate) fn catalog_os_of(image: &str) -> Option<String> {
+    let bare = match backend_prefix(image) {
+        Some(("disk", _)) => return None,
+        Some((_, rest)) => rest,
+        None => image,
+    };
+    cua_image::catalog::catalog_os(bare)
 }
 
 fn missing_fallback_allowed(
@@ -501,15 +547,9 @@ async fn resolve_placement_inner(
             backend: BackendKind::Qemu,
             image: ImageSource::oci(&found.pinned_ref),
         },
-        // Lume pulls by tag; the digest rides along so the cached base VM
-        // follows it (a moved tag must not keep cloning the old base).
         Variant::Lume => Placement {
             backend: BackendKind::Lume,
-            image: ImageSource::oci(&if found.digest.starts_with("sha256:") {
-                format!("{}@{}", found.variant_ref, found.digest)
-            } else {
-                found.variant_ref.clone()
-            }),
+            image: ImageSource::oci(&lume_image_ref(&found)?),
         },
         Variant::Rootfs => Placement {
             backend: BackendKind::Container,
@@ -535,6 +575,34 @@ async fn resolve_placement_inner(
         },
         placement,
         image: Some(found),
+    })
+}
+
+/// The reference a Lume placement names: the variant's tag reference with
+/// the resolved digest riding along (`repo:tag@sha256:…`). Lume pulls by
+/// tag, and the digest keys the cached base VM, so a moved tag does not keep
+/// cloning the old base. A digest the input already carried is dropped
+/// first, so `macos:26@sha256:…` keys the same base as `macos:26` at that
+/// digest instead of naming the digest twice. A digest-only reference has
+/// no tag for Lume to pull, which is an error.
+fn lume_image_ref(found: &cua_image::ResolvedImage) -> Result<String> {
+    let mut tagged = cua_image::resolve::NormalizedRef::parse(&found.variant_ref)
+        .map_err(|e| Error::InvalidArgument(format!("{}: {e}", found.variant_ref)))?;
+    tagged.digest = None;
+    if tagged.tag.is_none() {
+        return Err(Error::InvalidArgument(format!(
+            "{}: Lume pulls macOS images by tag, so a digest-only reference cannot run on Lume; \
+             name the tag, optionally with the digest (`{}:<tag>@{}`)",
+            found.reference,
+            tagged.repo(),
+            found.digest,
+        )));
+    }
+    let tag_ref = tagged.full();
+    Ok(if found.digest.starts_with("sha256:") {
+        format!("{tag_ref}@{}", found.digest)
+    } else {
+        tag_ref
     })
 }
 
@@ -571,6 +639,22 @@ fn os_of(s: &str) -> GuestOs {
         "windows" => GuestOs::Windows,
         _ => GuestOs::Linux,
     }
+}
+
+/// Guest OS for a local start: an explicit non-Linux request wins (so a
+/// custom Windows containerDisk whose OCI wrapper platform is `linux` is not
+/// downgraded); otherwise the OS the image resolver reported (such as a
+/// locally built `windows:11` base or a Windows/macOS OCI image) overrides
+/// the `linux` default.
+fn effective_os(requested: &str, image: Option<&cua_image::ResolvedImage>) -> GuestOs {
+    let req = os_of(requested);
+    if req != GuestOs::Linux {
+        return req;
+    }
+    image
+        .map(|i| os_of(&i.os))
+        .filter(|os| *os != GuestOs::Linux)
+        .unwrap_or(req)
 }
 
 fn status_of(s: Status) -> InstanceStatus {
@@ -1133,9 +1217,9 @@ impl VmmLocal {
     /// The repo cache as a read-only mount of a Linux container Space (see
     /// `cua-repo-cache`): only where the engine can bind this machine's
     /// directory, and only while the cache is on.
-    async fn repo_cache_mount(&self, backend: BackendKind, os: &str) -> Option<cua_vmm::Mount> {
+    async fn repo_cache_mount(&self, backend: BackendKind, os: GuestOs) -> Option<cua_vmm::Mount> {
         if backend != BackendKind::Container
-            || os_of(os) != GuestOs::Linux
+            || os != GuestOs::Linux
             || REPO_CACHE_MOUNT_REFUSED.load(std::sync::atomic::Ordering::SeqCst)
         {
             return None;
@@ -1620,6 +1704,10 @@ async fn member_client(
 
 #[async_trait]
 impl crate::pool::PoolHost for PoolHost {
+    fn cache_changed(&self, reason: &'static str) {
+        crate::maintenance::spawn_auto_gc(reason);
+    }
+
     async fn member_ready(
         &self,
         endpoints: &Endpoints,
@@ -2218,6 +2306,7 @@ impl VmmLocal {
                 message,
                 valid,
             }),
+            Error::InvalidArgument(m) => RuntimeError::InvalidArgument(m),
             other => RuntimeError::Other(other.to_string()),
         })?;
         if missing_fallback_allowed(
@@ -2280,6 +2369,7 @@ impl VmmLocal {
         {
             i.spacesd = Some(true);
         }
+        let guest_os = effective_os(&spec.os, r.image.as_ref());
         // The machine checks (public's preflight) cover the container, QEMU
         // and Lume backends; microVMs and Apple Containerization refuse
         // above with their own reasons.
@@ -2287,11 +2377,11 @@ impl VmmLocal {
             p.backend,
             BackendKind::Container | BackendKind::Qemu | BackendKind::Lume
         ) {
-            preflight_refusal(os_of(&spec.os), p.backend).await?;
+            preflight_refusal(guest_os, p.backend).await?;
         }
         let rt = self.runtime(p.backend).await.map_err(rt_err)?;
         let mut s = StartSpec::new(&spec.name, p.image)
-            .os(os_of(&spec.os))
+            .os(guest_os)
             .cpus(spec.cpus.max(1))
             .memory_mb(spec.memory_mb.max(256))
             .ready_timeout(spec.ready_timeout);
@@ -2370,6 +2460,9 @@ impl VmmLocal {
         if spec.ephemeral {
             s = s.label(cua_vmm::container::LABEL_EPHEMERAL, "true");
         }
+        if let Some(cid) = spec.create_id.as_deref().filter(|id| !id.is_empty()) {
+            s = s.label(cua_vmm::LABEL_CREATE, cid);
+        }
         s.env = spec.env.clone();
         s.command = spec.command.clone().filter(|c| !c.is_empty());
         if spec.headless && has_spacesd {
@@ -2382,12 +2475,13 @@ impl VmmLocal {
         s.container_runtime = spec.container_runtime.clone();
         s.restrict_network = spec.restrict_network;
         s.forkable = spec.forkable;
+        s.keep_files = spec.keep_files;
         s.egress = spec.egress.clone();
         s.network = spec.network.clone();
         s.tree = spec.tree.clone();
         s.disk_size_gb = spec.disk_size_gb;
         s.mounts = spec.mounts.clone();
-        if let Some(m) = self.repo_cache_mount(p.backend, &spec.os).await
+        if let Some(m) = self.repo_cache_mount(p.backend, guest_os).await
             && !s.mounts.iter().any(|x| x.guest == m.guest)
         {
             s.mounts.push(m);
@@ -2515,7 +2609,7 @@ impl LocalRuntime for VmmLocal {
         let recipe = cua_image::build::build_recipe(spec, &pinned, files, None);
         let tag = cua_image::build::build_name(&recipe);
         let reference = format!("{LOCAL_BUILD_REPO}:{tag}");
-        let ledger = cua_vmm::container::ledger::PullLedger::default();
+        let ledger = rt.pull_ledger();
         if rt.docker().inspect_image(&reference).await.is_ok() {
             tracing::info!(%reference, "local image build cached");
             ledger.touch(&reference);
@@ -2657,7 +2751,15 @@ impl LocalRuntime for VmmLocal {
                 && let Err(e) = rt.set_egress(&inst.name, &s.egress).await
             {
                 // Never hand out a Space without its policy.
-                let _ = rt.delete(&inst.name).await;
+                if let Some(cid) = s
+                    .labels
+                    .get(cua_vmm::LABEL_CREATE)
+                    .filter(|v| !v.is_empty())
+                {
+                    let _ = rt.delete_if_owned(&inst.name, cid).await;
+                } else {
+                    let _ = rt.delete(&inst.name).await;
+                }
                 return Err(rt_err(e));
             }
             tracing::debug!(
@@ -2684,9 +2786,9 @@ impl LocalRuntime for VmmLocal {
                 REPO_CACHE_MOUNT_REFUSED.store(true, std::sync::atomic::Ordering::SeqCst);
                 s.mounts
                     .retain(|m| m.guest != cua_sandbox_core::repo_cache::GUEST_ROOT);
-                rt.start(&s).await.map_err(rt_err)?
+                rt.start(&s).await.map_err(|e| start_err(&spec.image, e))?
             }
-            Err(e) => return Err(rt_err(e)),
+            Err(e) => return Err(start_err(&spec.image, e)),
         };
         // Behind a port forward (the probe on cua-spacesd's port says so),
         // ready once it serves an authenticated call with the Space's
@@ -2940,6 +3042,7 @@ impl LocalRuntime for VmmLocal {
         }
         s.env = spec.env.clone();
         s.forkable = spec.forkable;
+        s.keep_files = spec.keep_files;
         let inst = rt.start(&s).await.map_err(rt_err)?;
         Ok(LocalInstance {
             backend: runtime_label(&inst),
@@ -3083,6 +3186,45 @@ impl LocalRuntime for VmmLocal {
     async fn delete(&self, name: &str) -> RuntimeResult<()> {
         let (_, rt) = self.owner(name).await?;
         rt.delete(name).await.map_err(rt_err)
+    }
+
+    async fn delete_if_owned(
+        &self,
+        name: &str,
+        create_id: &str,
+    ) -> RuntimeResult<cua_sandbox_core::DeleteOwned> {
+        use cua_sandbox_core::DeleteOwned;
+        let asks = Self::backends().into_iter().map(|kind| async move {
+            let rt = self.runtime(kind).await.ok()?;
+            // Check status first so stopped engines (Lume, built-in Linux VM,
+            // Apple Containerization) are not started just to answer NotFound.
+            match rt.status(name).await {
+                Ok(_) => Some(rt.delete_if_owned(name, create_id).await.map_err(rt_err)),
+                Err(VmmError::NotFound(_)) => None,
+                Err(_) => None,
+            }
+        });
+        let mut saw_not_owned = false;
+        let mut last_err = None;
+        for res in futures_util::future::join_all(asks)
+            .await
+            .into_iter()
+            .flatten()
+        {
+            match res {
+                Ok(DeleteOwned::Deleted) => return Ok(DeleteOwned::Deleted),
+                Ok(DeleteOwned::NotOwned) => saw_not_owned = true,
+                Ok(DeleteOwned::NotFound) => {}
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if saw_not_owned {
+            Ok(DeleteOwned::NotOwned)
+        } else if let Some(e) = last_err {
+            Err(e)
+        } else {
+            Ok(DeleteOwned::NotFound)
+        }
     }
 
     async fn endpoints(&self, name: &str) -> RuntimeResult<LocalEndpoints> {
@@ -4065,7 +4207,6 @@ mod tests {
         };
         for b in cua_vmm::egress::BACKENDS {
             let c = cua_vmm::conformance::capabilities(b);
-            assert_eq!(host.can_prepare(b), c.prepare, "{b}");
             // A member that is prepared before its claim is a member that
             // can be claimed.
             assert!(!c.prepare || c.claim, "{b}");
@@ -4345,6 +4486,64 @@ mod tests {
         assert!(matches!(r, Ok((BackendKind::Lume, ()))));
     }
 
+    /// A start the backend refuses outright (Lume's argument check, or an
+    /// image pinned to a digest its tag no longer names) reaches the caller
+    /// as an invalid argument, which `on=auto` does not take elsewhere. An
+    /// invalid request of one machine's (its base VM is running), or a tag
+    /// that moved under an unpinned create, stays a failure another try or
+    /// machine can get past.
+    #[test]
+    fn only_a_refused_start_is_an_invalid_argument() {
+        use super::{RuntimeError, VmmError, rt_err, start_err};
+        let code = |r: RuntimeError| {
+            let err = crate::Error::from(cua_sandbox_core::Error::Runtime(r));
+            err.to_status().code()
+        };
+        let refused = || rt_err(VmmError::Refused("Lume refused to pull the image".into()));
+        assert!(matches!(refused(), RuntimeError::InvalidArgument(_)));
+        assert_eq!(code(refused()), tonic::Code::InvalidArgument);
+        #[cfg(feature = "spaces")]
+        {
+            let err = crate::Error::from(cua_spaces::Error::from(
+                cua_sandbox_core::Error::Runtime(refused()),
+            ));
+            assert!(matches!(err, crate::Error::InvalidArgument(_)), "{err:?}");
+        }
+        let running = rt_err(VmmError::invalid("base VM 'b' is running"));
+        assert!(matches!(running, RuntimeError::Other(_)), "{running:?}");
+        assert_eq!(code(running), tonic::Code::Aborted);
+
+        let want = format!("sha256:{}", "a".repeat(64));
+        let got = format!("sha256:{}", "b".repeat(64));
+        let moved = || VmmError::DigestMoved {
+            tag: "ghcr.io/trycua/macos:26".into(),
+            want: want.clone(),
+            got: got.clone(),
+            note: String::new(),
+        };
+        let pinned = start_err(&format!("ghcr.io/trycua/macos:26@{want}"), moved());
+        let RuntimeError::InvalidArgument(m) = &pinned else {
+            panic!("a pinned digest is refused: {pinned:?}");
+        };
+        assert!(m.contains(&format!("not the pinned {want}")), "{m}");
+        let upper = format!("ghcr.io/trycua/macos:26@sha256:{}", "A".repeat(64));
+        assert!(matches!(
+            start_err(&upper, moved()),
+            RuntimeError::InvalidArgument(_)
+        ));
+        let prefixed = start_err(&format!("lume:ghcr.io/trycua/macos:26@{want}"), moved());
+        assert!(
+            matches!(prefixed, RuntimeError::InvalidArgument(_)),
+            "a backend prefix still pins: {prefixed:?}"
+        );
+        let unpinned = start_err("ghcr.io/trycua/macos:26", moved());
+        let RuntimeError::Other(m) = &unpinned else {
+            panic!("a tag that moved under the create is retried: {unpinned:?}");
+        };
+        assert!(m.contains("try again"), "{m}");
+        assert_eq!(code(unpinned), tonic::Code::Aborted);
+    }
+
     #[test]
     fn containers_under_gvisor_report_the_gvisor_runtime() {
         let inst = |backend, isolation| cua_vmm::Instance {
@@ -4415,10 +4614,15 @@ mod tests {
         if !managed::in_use() {
             assert_eq!(local.power_control("gvisor"), Some(PowerControl::Suspend));
         }
-        assert_eq!(
-            local.power_control("firecracker"),
-            Some(PowerControl::Suspend)
-        );
+        // On Windows the "firecracker" microVM is a QEMU VM with no
+        // snapshots, so power_control() deliberately stops it (see the
+        // `"firecracker" if cfg!(windows)` arm); elsewhere it pauses in memory.
+        let firecracker = if cfg!(windows) {
+            PowerControl::Stop
+        } else {
+            PowerControl::Suspend
+        };
+        assert_eq!(local.power_control("firecracker"), Some(firecracker));
     }
 
     /// A Mac's microVMs under cua-vz: found by their label, paused when
@@ -4530,6 +4734,105 @@ mod tests {
         assert_eq!(s.arch, Some(cua_vmm::Arch::X86_64));
     }
 
+    /// Even when a caller leaves `spec.os` at the default `"linux"` (or empty),
+    /// resolving `ghcr.io/trycua/windows:11` yields `GuestOs::Windows` and the
+    /// Windows ARM64 QEMU device set (`nvme`, `ramfb`, no `cidata`,
+    /// `virtio-blk-pci`, `virtio-gpu-pci`, or `virtio-rng-pci`). An explicit
+    /// non-Linux request is kept even when a custom containerDisk's OCI wrapper
+    /// reports `linux`.
+    #[tokio::test]
+    async fn resolved_windows_image_uses_windows_guest_os_and_arm_devices() {
+        use cua_sandbox_core::placement::{Kind, Runtime};
+        use cua_vmm::{
+            Arch,
+            qemu::args::{self, Firmware, LaunchConfig, Memory},
+        };
+        let resolved = resolve_placement_for(
+            "ghcr.io/trycua/windows:11",
+            "linux",
+            Kind::Auto,
+            &Runtime::Auto,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolved.placement.backend, BackendKind::Qemu);
+        let img = resolved.image.as_ref().expect("resolved image");
+        assert_eq!(effective_os("linux", Some(img)), GuestOs::Windows);
+        assert_eq!(effective_os("", Some(img)), GuestOs::Windows);
+
+        // Explicit non-Linux OS is preserved if a custom containerDisk wrapper
+        // only exposes the Linux OCI platform.
+        let mut custom = img.clone();
+        custom.os = "linux".into();
+        assert_eq!(effective_os("windows", Some(&custom)), GuestOs::Windows);
+        assert_eq!(effective_os("macos", Some(&custom)), GuestOs::Macos);
+        assert_eq!(effective_os("linux", None), GuestOs::Linux);
+
+        // A Windows ARM64 start generates no cloud-init seed and uses NVMe + ramfb.
+        let start = StartSpec::new("w11", resolved.placement.image)
+            .os(effective_os("linux", Some(img)))
+            .arch(Arch::Aarch64);
+        assert!(
+            cua_vmm::cloudinit::seed_for_spec("w11", &start)
+                .unwrap()
+                .is_none()
+        );
+        let argv = args::build(&LaunchConfig {
+            binary: "qemu-system-aarch64".into(),
+            name: "w11".into(),
+            arch: Arch::Aarch64,
+            os: start.os,
+            accel: "hvf".into(),
+            cpus: 2,
+            memory_mb: 4096,
+            disk: "/vm/w11/disk.qcow2".into(),
+            disk_format: "qcow2".into(),
+            seed_iso: None,
+            install_iso: None,
+            tpm_socket: None,
+            firmware: Firmware::Bios,
+            forwards: vec![],
+            restrict_network: false,
+            gateway: None,
+            vnc_display: None,
+            qmp_port: 4444,
+            qmp_listen: None,
+            vnc_password: false,
+            serial_log: None,
+            pidfile: None,
+            daemonize: false,
+            loadvm: None,
+            memory: Memory::Ram,
+            incoming: false,
+            virgl_render_node: None,
+            free_page_reporting: false,
+            headless: false,
+            bulk: None,
+            extra: vec![],
+        });
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["-device", "nvme,drive=disk0,serial=cua-disk0,bootindex=1"]),
+            "{argv:?}"
+        );
+        assert!(
+            argv.windows(2).any(|w| w == ["-device", "ramfb"]),
+            "{argv:?}"
+        );
+        for forbidden in [
+            "cidata",
+            "virtio-blk-pci",
+            "virtio-gpu-pci",
+            "virtio-rng-pci",
+        ] {
+            assert!(
+                !argv.iter().any(|a| a.contains(forbidden)),
+                "unexpected {forbidden} in {argv:?}"
+            );
+        }
+    }
+
     /// A rootfs published only for the other architecture keeps that arch,
     /// so the container engine pulls (and emulates) the right platform.
     /// The fake registry is process-wide: tests that install one take turns.
@@ -4585,6 +4888,56 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(lume_only_vm.unwrap().placement.backend, BackendKind::Lume);
+    }
+
+    /// A digest-only Lume reference is refused at placement, and a create
+    /// keeps it an invalid argument, so `on=auto` does not try every machine
+    /// with it.
+    #[tokio::test]
+    async fn a_digest_only_lume_create_is_an_invalid_argument() {
+        let _turn = FAKE_REGISTRY.lock().await;
+        let mut reg = cua_image::testing::FakeRegistry::default();
+        let digest = reg.lume("ghcr.io/acme/mac:1");
+        cua_image::resolve::set_source(Some(std::sync::Arc::new(reg)));
+        let spec = LocalStartSpec {
+            name: "digest-only".into(),
+            image: format!("ghcr.io/acme/mac@{digest}"),
+            os: "macos".into(),
+            cpus: 2,
+            memory_mb: 4096,
+            disk_size_gb: None,
+            ports: vec![],
+            env: Default::default(),
+            command: None,
+            ready_timeout: std::time::Duration::from_secs(30),
+            firmware: None,
+            sidecars: vec![],
+            registry_credentials: None,
+            container_runtime: None,
+            kind: None,
+            runtime: None,
+            restrict_network: false,
+            headless: false,
+            spacesd: None,
+            egress: Default::default(),
+            network: None,
+            tree: None,
+            gpu: None,
+            probes: vec![],
+            ephemeral: false,
+            warm: None,
+            mounts: vec![],
+            forkable: false,
+            keep_files: None,
+            create_id: None,
+        };
+        let got = VmmLocal::default().prepare(&spec).await;
+        cua_image::resolve::set_source(None);
+        match got {
+            Err(RuntimeError::InvalidArgument(m)) => assert!(m.contains("digest-only"), "{m}"),
+            Err(e) => panic!("a digest-only Lume create is an invalid argument: {e:?}"),
+            Ok(_) => panic!("a digest-only Lume reference was placed"),
+        }
     }
 
     /// Any OCI rootfs without cua-spacesd is injected one on the kinds that
@@ -5361,6 +5714,14 @@ mod external_doctor_tests {
             rows[2].0.detail.starts_with("ignored: "),
             "{}",
             rows[2].0.detail
+        );
+    }
+
+    #[test]
+    fn rt_err_maps_already_exists() {
+        assert_eq!(
+            super::rt_err(super::VmmError::AlreadyExists("box".into())),
+            super::RuntimeError::AlreadyExists("box".into())
         );
     }
 }

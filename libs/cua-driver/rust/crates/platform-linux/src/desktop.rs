@@ -74,32 +74,70 @@ pub fn desktop() -> Desktop {
 /// Classify again after this process rewrote its display variables, as the
 /// nested session does once it has started.
 pub(crate) fn reclassify() -> Desktop {
-    let desktop = classify(|name| std::env::var_os(name));
+    let desktop = classify(|name| std::env::var_os(name), hyprland_serves_display);
     *DESKTOP.write().unwrap_or_else(PoisonError::into_inner) = Some(desktop);
     desktop
 }
 
+/// Whether [`ENABLE_WAYLAND_ENV`] opts into the native Wayland backend,
+/// whatever the session.
+pub fn wayland_opted_in() -> bool {
+    opted_in(std::env::var(ENABLE_WAYLAND_ENV).ok().as_deref())
+}
+
 /// Whether `value` of [`ENABLE_WAYLAND_ENV`] opts in: any
 /// value other than empty, `0` or `false`.
-pub(crate) fn opted_in(value: Option<&str>) -> bool {
+fn opted_in(value: Option<&str>) -> bool {
     value.is_some_and(|value| {
         let value = value.trim();
         !value.is_empty() && value != "0" && !value.eq_ignore_ascii_case("false")
     })
 }
 
-fn classify(var: impl Fn(&str) -> Option<OsString>) -> Desktop {
+/// Whether a live Hyprland instance serves `WAYLAND_DISPLAY`.
+fn hyprland_serves_display() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        crate::wayland::hyprland::serves_wayland_display()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// `hyprland_serves_display` is asked only when a desktop name is the one sign
+/// of Hyprland.
+fn classify(
+    var: impl Fn(&str) -> Option<OsString>,
+    hyprland_serves_display: impl FnOnce() -> bool,
+) -> Desktop {
     if var("WAYLAND_DISPLAY").is_none() {
         return Desktop::X11;
     }
     let text = |name| var(name).and_then(|value| value.into_string().ok());
     let set = |name| var(name).is_some_and(|value| !value.is_empty());
+    // A Hyprland session whose HYPRLAND_INSTANCE_SIGNATURE is unset or empty
+    // (for example a service started before the compositor) still names
+    // itself in the desktop variables. Without reachable IPC (for example in a
+    // sandbox) the name alone would only cost it the generic Wayland routes.
+    let names_hyprland = |name| {
+        text(name).is_some_and(|value| {
+            value
+                .split(':')
+                .any(|part| part.trim().eq_ignore_ascii_case("hyprland"))
+        })
+    };
     let compositor = if text("CUA_INJECT_SOCKET").is_some_and(|socket| !socket.is_empty()) {
         Compositor::Injected
     } else if set("HYPRLAND_INSTANCE_SIGNATURE") {
         Compositor::Hyprland
     } else if set("NIRI_SOCKET") {
         Compositor::Niri
+    } else if (names_hyprland("XDG_CURRENT_DESKTOP") || names_hyprland("XDG_SESSION_DESKTOP"))
+        && hyprland_serves_display()
+    {
+        Compositor::Hyprland
     } else {
         Compositor::Other
     };
@@ -110,15 +148,60 @@ fn classify(var: impl Fn(&str) -> Option<OsString>) -> Desktop {
     }
 }
 
+/// Whether this is a KDE Plasma session on X11, read fresh: an explicit
+/// `XDG_SESSION_TYPE`, else `WAYLAND_DISPLAY` or `DISPLAY`, decides X11, and
+/// any desktop-name variable or `KDE_FULL_SESSION` names KDE.
+pub(crate) fn kde_x11() -> bool {
+    kde_x11_from(|name| std::env::var_os(name))
+}
+
+fn kde_x11_from(var: impl Fn(&str) -> Option<OsString>) -> bool {
+    let text = |name| var(name).and_then(|value| value.into_string().ok());
+    let set = |name| text(name).is_some_and(|value| !value.trim().is_empty());
+    let session_type = text("XDG_SESSION_TYPE");
+    let explicit_x11 = session_type
+        .as_deref()
+        .is_some_and(|value| value.eq_ignore_ascii_case("x11"));
+    let explicit_wayland = session_type
+        .as_deref()
+        .is_some_and(|value| value.eq_ignore_ascii_case("wayland"));
+    if explicit_wayland || (!explicit_x11 && set("WAYLAND_DISPLAY")) {
+        return false;
+    }
+    let names_kde = |name| {
+        text(name).is_some_and(|value| {
+            value.split([':', ';', ',']).map(str::trim).any(|token| {
+                token.eq_ignore_ascii_case("kde") || token.eq_ignore_ascii_case("plasma")
+            })
+        })
+    };
+    let kde = names_kde("XDG_CURRENT_DESKTOP")
+        || names_kde("XDG_SESSION_DESKTOP")
+        || names_kde("DESKTOP_SESSION")
+        || text("KDE_FULL_SESSION").is_some_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes"
+            )
+        });
+    (explicit_x11 || set("DISPLAY")) && kde
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn classify_env(vars: &[(&str, &str)]) -> Desktop {
-        classify(|name| {
+    fn env<'a>(vars: &'a [(&str, &str)]) -> impl Fn(&str) -> Option<OsString> + 'a {
+        |name| {
             vars.iter()
                 .find(|(key, _)| *key == name)
                 .map(|(_, value)| OsString::from(value))
+        }
+    }
+
+    fn classify_env(vars: &[(&str, &str)]) -> Desktop {
+        classify(env(vars), || {
+            panic!("no Hyprland probe expected for {vars:?}")
         })
     }
 
@@ -190,5 +273,140 @@ mod tests {
             ]),
             Desktop::XWayland(Compositor::Hyprland)
         );
+    }
+
+    #[test]
+    fn a_desktop_name_is_hyprland_only_when_an_instance_serves_the_display() {
+        for named in [
+            &[("XDG_CURRENT_DESKTOP", "Hyprland")][..],
+            &[("XDG_SESSION_DESKTOP", "Hyprland")],
+            &[
+                ("HYPRLAND_INSTANCE_SIGNATURE", ""),
+                ("XDG_CURRENT_DESKTOP", "wlroots:hyprland"),
+            ],
+        ] {
+            let vars = [&WAYLAND[..], named].concat();
+            for (served, expected) in [(true, Compositor::Hyprland), (false, Compositor::Other)] {
+                assert_eq!(
+                    classify(env(&vars), || served),
+                    Desktop::Wayland(expected),
+                    "{named:?}"
+                );
+            }
+        }
+        // Any stronger evidence decides without a probe.
+        for (name, value, expected) in [
+            ("NIRI_SOCKET", "/run/niri.sock", Compositor::Niri),
+            ("CUA_INJECT_SOCKET", "/run/cua.sock", Compositor::Injected),
+            ("HYPRLAND_INSTANCE_SIGNATURE", "abc", Compositor::Hyprland),
+        ] {
+            let extra = [(name, value), ("XDG_CURRENT_DESKTOP", "Hyprland")];
+            assert_eq!(
+                classify_env(&[&WAYLAND[..], &extra].concat()),
+                Desktop::Wayland(expected),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            classify_env(&[&WAYLAND[..], &[("XDG_CURRENT_DESKTOP", "GNOME")]].concat()),
+            Desktop::Wayland(Compositor::Other)
+        );
+        assert_eq!(
+            classify_env(&[("XDG_CURRENT_DESKTOP", "Hyprland")]),
+            Desktop::X11
+        );
+    }
+
+    #[test]
+    fn kde_on_x11_is_named_by_any_desktop_variable_unless_the_session_is_wayland() {
+        let kde_x11 = |vars: &[(&str, &str)]| kde_x11_from(env(vars));
+        let table: &[(&[(&str, &str)], bool)] = &[
+            (
+                &[
+                    ("XDG_SESSION_TYPE", "x11"),
+                    ("XDG_CURRENT_DESKTOP", "KDE"),
+                    ("DISPLAY", ":0"),
+                ],
+                true,
+            ),
+            (
+                &[
+                    ("XDG_SESSION_TYPE", "x11"),
+                    ("XDG_CURRENT_DESKTOP", "KDE"),
+                    ("DISPLAY", ":0"),
+                    ("WAYLAND_DISPLAY", "wayland-0"),
+                ],
+                true,
+            ),
+            (
+                &[
+                    ("XDG_SESSION_DESKTOP", "plasma"),
+                    ("KDE_FULL_SESSION", "true"),
+                    ("DISPLAY", ":1"),
+                ],
+                true,
+            ),
+            (
+                &[("DESKTOP_SESSION", "ubuntu;KDE"), ("DISPLAY", ":0")],
+                true,
+            ),
+            (&[("KDE_FULL_SESSION", " Yes "), ("DISPLAY", ":0")], true),
+            (
+                &[
+                    ("XDG_SESSION_TYPE", "wayland"),
+                    ("XDG_CURRENT_DESKTOP", "KDE"),
+                    ("KDE_FULL_SESSION", "true"),
+                    ("DISPLAY", ":0"),
+                ],
+                false,
+            ),
+            (
+                &[
+                    ("XDG_CURRENT_DESKTOP", "KDE"),
+                    ("DISPLAY", ":0"),
+                    ("WAYLAND_DISPLAY", "wayland-0"),
+                ],
+                false,
+            ),
+            (
+                &[
+                    ("XDG_CURRENT_DESKTOP", "KDE"),
+                    ("DISPLAY", ":0"),
+                    ("WAYLAND_DISPLAY", " "),
+                ],
+                true,
+            ),
+            (
+                &[
+                    ("XDG_SESSION_TYPE", "x11"),
+                    ("XDG_CURRENT_DESKTOP", "GNOME"),
+                    ("DISPLAY", ":0"),
+                ],
+                false,
+            ),
+            (&[("XDG_CURRENT_DESKTOP", "KDE")], false),
+            (
+                &[("XDG_SESSION_TYPE", "x11"), ("XDG_CURRENT_DESKTOP", "KDE")],
+                true,
+            ),
+            (&[("KDE_FULL_SESSION", "0"), ("DISPLAY", ":0")], false),
+        ];
+        for (vars, expected) in table {
+            assert_eq!(kde_x11(vars), *expected, "{vars:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_non_false_value_opts_into_native_wayland() {
+        for (value, expected) in [
+            (None, false),
+            (Some(""), false),
+            (Some(" 0 "), false),
+            (Some("FALSE"), false),
+            (Some("1"), true),
+            (Some("yes"), true),
+        ] {
+            assert_eq!(opted_in(value), expected, "{value:?}");
+        }
     }
 }

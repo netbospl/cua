@@ -10,16 +10,7 @@
 //!    on UIA/MSAA-indexed clicks (not just pixel-addressed ones).
 
 #[cfg(target_os = "windows")]
-use std::sync::Arc;
-
-#[cfg(target_os = "windows")]
-use cua_driver_core::snapshot_store::{current_runtime_store, register_runtime_store};
-
-#[cfg(target_os = "windows")]
 use crate::uia::snapshot::{SnapshotKind, UiaSnapshot};
-
-#[cfg(target_os = "windows")]
-use crate::uia::Snapshots;
 
 use cua_driver_core::recording::ScreenshotCapture;
 
@@ -37,19 +28,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 #[cfg(target_os = "windows")]
 pub(crate) fn install() {
     cua_driver_core::recording::set_classified_screenshot_fn(screenshot_for_recording);
-    cua_driver_core::recording::set_click_marker_fn(|png_bytes, x, y| {
-        crate::capture::crosshair_png_bytes(png_bytes, x, y).ok()
-    });
     cua_driver_core::recording::set_budgeted_ax_snapshot_fn(app_state_json_for);
     cua_driver_core::recording::set_element_bounds_fn(element_window_local_xy);
     cua_driver_core::video::set_video_backend_factory(Box::new(
         cua_driver_core::video_ffmpeg::FfmpegVideoBackendFactory,
     ));
-}
-
-#[cfg(target_os = "windows")]
-pub fn set_snapshots(cache: Arc<Snapshots>) {
-    register_runtime_store(&cache);
 }
 
 /// Resolve the window whose application evidence should be captured. Keep a
@@ -60,11 +43,11 @@ pub fn set_snapshots(cache: Arc<Snapshots>) {
 pub fn resolve_window_for_recording(window_id: Option<u64>, pid: Option<i64>) -> Option<u64> {
     if let Some(window_id) = window_id {
         let hwnd = HWND(window_id as *mut _);
-        if unsafe { IsWindow(hwnd) }.as_bool() {
+        if unsafe { IsWindow(Some(hwnd)) }.as_bool() {
             let popup = unsafe { GetLastActivePopup(hwnd) };
             if !unsafe { IsWindowEnabled(hwnd) }.as_bool()
                 && popup != hwnd
-                && unsafe { IsWindow(popup) }.as_bool()
+                && unsafe { IsWindow(Some(popup)) }.as_bool()
                 && unsafe { IsWindowVisible(popup) }.as_bool()
             {
                 let mut popup_pid = 0;
@@ -114,40 +97,44 @@ pub(crate) fn capture_dispatch_click_target(window_id: u64, pid: u32, x: i32, y:
 #[cfg(target_os = "windows")]
 /// Per-turn application state for trajectory recording, walked under the
 /// shared `get_window_state` budget. The walk reports the shared walk fields so
-/// the turn evidence says when the tree is partial. UIA's bulk cache fetch is
-/// not interruptible per node; the recorder's backstop bounds it.
+/// the turn evidence says when the tree is partial. A single
+/// UIA call is not interruptible; the recorder's backstop bounds it.
 pub fn app_state_json_for(
     window_id: Option<u64>,
     pid: Option<i64>,
     budget: cua_driver_core::recording::StateCaptureBudget,
 ) -> Option<Vec<u8>> {
+    // The recorder runs this hook on its own state-capture thread.
+    if let Err(error) = crate::dpi::use_per_monitor_v2_for_current_thread() {
+        tracing::warn!(target: "recording", "application-state capture refused: {error}");
+        return None;
+    }
     let pid = u32::try_from(pid?).ok()?;
     let hwnd = resolve_window_for_recording(window_id, Some(pid.into()))?;
     let mut walk = cua_driver_core::walk_budget::WalkBudget::new(
         budget.timeout_ms,
         crate::uia::DEFAULT_MAX_TOTAL_ELEMENTS,
     );
-    let result =
+    let mut result =
         crate::uia::walk_tree_budgeted(hwnd, None, crate::uia::DEFAULT_MAX_DEPTH, &mut walk);
     let kind = if result.nodes.iter().any(|node| node.msaa_role.is_some()) {
         SnapshotKind::Msaa
     } else {
         SnapshotKind::Uia
     };
-    let _native_payload = UiaSnapshot::from_nodes(&result.nodes, kind);
+    let _native_payload = UiaSnapshot::from_nodes(&mut result.nodes, kind);
     let element_count = result
         .nodes
         .iter()
         .filter(|n| n.element_index.is_some())
         .count();
-    let mut payload = serde_json::json!({
-        "pid": pid,
-        "window_id": hwnd,
-        "element_count": element_count,
-        "tree_markdown": result.tree_markdown,
-    });
-    walk.outcome().apply(&mut payload);
-    serde_json::to_vec_pretty(&payload).ok()
+    cua_driver_core::recording::app_state_json(
+        i64::from(pid),
+        hwnd,
+        element_count,
+        &result.tree_markdown,
+        &walk.outcome(),
+    )
 }
 
 #[cfg(target_os = "windows")]
@@ -156,29 +143,25 @@ pub fn element_window_local_xy(
     args: &serde_json::Value,
     capture_point: bool,
 ) -> Option<(u64, Option<(f64, f64)>)> {
-    let cache = current_runtime_store::<UiaSnapshot>()?;
-    let pid_u32 = u32::try_from(pid).ok()?;
-    let resolved = cache.resolve(pid_u32 as i32, args).ok()?;
-    let cua_driver_core::element_token::ResolvedElement::Element {
-        window_id, element, ..
-    } = resolved
-    else {
-        return None;
-    };
-    if !capture_point {
-        return Some((window_id, None));
-    }
-    let (sx, sy) = element.center;
-    // The cached center is in SCREEN coords. Convert to window-local pixel
-    // coords by subtracting the window's screen origin (GetWindowRect-equivalent
-    // in WindowInfo). Windows captures at logical pixels so no scale factor.
-    let wins = crate::win32::list_windows(Some(pid_u32));
-    let point = wins
-        .iter()
-        .find(|w| w.hwnd == window_id)
-        .filter(|_| element.rect.is_some())
-        .map(|win| ((sx - win.x) as f64, (sy - win.y) as f64));
-    Some((window_id, point))
+    let pid = u32::try_from(pid).ok()?;
+    cua_driver_core::recording::recorded_element::<UiaSnapshot>(
+        pid as i32,
+        args,
+        capture_point,
+        |window_id, _, element| {
+            element.rect?;
+            let crate::win32::PidWindowLookup::Found(window) =
+                crate::win32::lookup_window_for_pid(pid, window_id)
+            else {
+                return None;
+            };
+            let (sx, sy) = element.center;
+            Some((
+                f64::from(sx) - f64::from(window.x),
+                f64::from(sy) - f64::from(window.y),
+            ))
+        },
+    )
 }
 
 #[cfg(not(target_os = "windows"))]

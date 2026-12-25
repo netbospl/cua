@@ -177,7 +177,7 @@ fn harness_lo_vcl_font_color_expand_opens_picker() {
         "get_window_state",
         serde_json::json!({
             "pid": pid as i64, "window_id": wid,
-            "capture_mode": "ax", "query": "Font Color"
+            "query": "Font Color"
         }),
     );
     let text = snap.text();
@@ -216,7 +216,7 @@ fn harness_lo_vcl_font_color_expand_opens_picker() {
     );
     let resp_text = resp.text();
     assert!(
-        resp_text.starts_with("✅"),
+        !resp.is_error(),
         "click(action:expand) failed: {resp_text:?}"
     );
     assert!(

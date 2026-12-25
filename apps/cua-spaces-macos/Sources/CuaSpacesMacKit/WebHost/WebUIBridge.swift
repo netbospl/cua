@@ -107,7 +107,7 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply {
         "devices.get", "devices.enroll", "devices.checkEnrolled", "devices.approve", "devices.rename",
         "devices.revoke", "devices.confirmMachine", "devices.createPairingCode", "devices.pairingCodes",
         "devices.revokePairingCode", "teams.list", "storage.get", "storage.run",
-        "notifications.list", "notifications.markAllRead", "notifications.markRead",
+        "notifications.list", "notifications.markAllRead", "notifications.markRead", "notifications.delete", "notifications.deleteAll",
         "telemetry.track", "telemetry.linkNotice", "telemetry.acknowledgeLinkNotice", "crashReporting.config", "spaces.usage", "spaces.reach", "spaces.windows", "stream.pip",
         // A Space's thumbnail (WebUIBridge+Thumbnails.swift).
         "spaces.thumbnail",
@@ -786,10 +786,12 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply {
             return Self.createOptions(env: model.knownNewSpaceEnv(), macosVmsRunning: nil, pending: true)
         }
         let env = await model.newSpaceEnv()
-        return Self.createOptions(env: env, macosVmsRunning: model.runningMacosVms, pending: false)
+        return Self.createOptions(env: env, macosVmsRunning: model.runningMacosVms, pending: false,
+                                  hostsError: model.hostsError)
     }
 
-    static func createOptions(env: AppWizardEnv, macosVmsRunning: Int?, pending: Bool) -> [String: Any] {
+    static func createOptions(env: AppWizardEnv, macosVmsRunning: Int?, pending: Bool,
+                              hostsError: String? = nil) -> [String: Any] {
         var out: [String: Any] = [
             "local": [
                 "available": env.localAvailable,
@@ -805,6 +807,7 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply {
             "macosVmsRunning": macosVmsRunning.map { NSNumber(value: $0) } ?? NSNull(),
         ]
         if pending { out["pending"] = true }
+        if let hostsError { out["hostsError"] = hostsError }
         return out
     }
 

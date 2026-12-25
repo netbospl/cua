@@ -348,10 +348,11 @@ where
 }
 
 pub(crate) async fn proxy(socket_path: &str) -> anyhow::Result<()> {
-    #[cfg(unix)]
-    let stream = tokio::net::UnixStream::connect(socket_path).await?;
-    #[cfg(windows)]
-    let stream = tokio::net::windows::named_pipe::ClientOptions::new().open(socket_path)?;
+    let stream = cua_driver_core::ipc::LocalIpcStream::connect(
+        socket_path,
+        cua_driver_core::ipc::ConnectPolicy::REQUEST,
+    )
+    .await?;
     relay(stream).await
 }
 
@@ -612,7 +613,6 @@ mod tests {
                 },
                 host_owns_permission_ux: false,
                 host_bundle_id: None,
-                claude_code_compatibility: false,
                 prepare_desktop_environment: false,
                 register_host_tools: None,
                 authorization_host: None,
@@ -717,11 +717,11 @@ mod tests {
         let service = Service::for_sdk(sdk.clone()).unwrap();
         let (mut client, task) = start(sdk.clone(), service);
         let mut binding = client.open().await;
-        let legacy = json!({"name": "get_screen_size", "arguments": {}});
+        let legacy = json!({"name": "list_windows", "arguments": {}});
         let typed = |id: &str| {
             let mut envelope = envelope(id);
             envelope["operation"] = json!("call");
-            envelope["name"] = json!("get_screen_size");
+            envelope["name"] = json!("list_windows");
             envelope
         };
 

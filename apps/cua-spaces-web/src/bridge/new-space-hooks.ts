@@ -75,6 +75,8 @@ export interface NewSpaceWizardHook {
   env: WizardEnv;
   /** macOS VMs running on this machine, when the host says (Apple's limit). */
   macosVmsRunning: number | null;
+  /** Why reading your other computers failed or timed out, when it did. */
+  hostsError: string | null;
   /** The core's view, while open. */
   view: WizardView | null;
   /** The address form's text, while open. */
@@ -116,6 +118,7 @@ export function useNewSpaceWizard(): NewSpaceWizardHook {
     pinned: s.pinnedEnv !== null,
     env,
     macosVmsRunning: s.options?.macosVmsRunning ?? null,
+    hostsError: s.options?.hostsError ?? null,
     view,
     address: (s.state?.address as { url: string; token: string; name: string } | undefined) ?? { url: "", token: "", name: "" },
     show(on, os) {
@@ -408,7 +411,7 @@ export function useCloudActions(): CloudActionsHook {
   };
 }
 
-/* ---- Windows: the runtime fix ("Install Docker Desktop") ------------------ */
+/* ---- Windows: the runtime fix ("Set up Linux support") --------------------- */
 
 /** How often the options are read again while a fix runs, and for how long after one started. */
 export const RUNTIME_FIX_POLL_MS = 3_000;
@@ -424,8 +427,7 @@ export interface RuntimeFixHook {
 }
 
 /**
- * The host's fix for a machine with no local runtime (Windows: install or
- * start Docker Desktop). While it runs, or for a while after it started,
+ * The host's fix for a machine with no local runtime (Windows: set up WSL 2). While it runs, or for a while after it started,
  * the options are read again so the reason, the button and the wizard's
  * Continue follow the install and the engine's start.
  */

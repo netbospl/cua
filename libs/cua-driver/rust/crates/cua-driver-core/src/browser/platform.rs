@@ -3,13 +3,11 @@
 
 //! The platform-adapter contract for the browser-tool surface.
 //!
-//! Core owns schemas, semantics, CDP handling, the target/ref store,
+//! Core owns schemas, CDP handling, target and tab bindings,
 //! lifecycle cleanup, and correlation. Platform crates own everything
 //! that requires OS identity: process fingerprints, native window
-//! metadata, browser classification, loopback-endpoint ownership, and
-//! explicit endpoint setup. This trait is the entire boundary — a
-//! platform crate implements it without depending on core internals,
-//! and core never reaches into a platform crate.
+//! metadata, profile paths, listener ownership, and native setup actions.
+//! Core correlates these observations and owns each pending setup.
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -20,6 +18,34 @@ use super::refusal::BrowserRefusal;
 use super::types::{
     BrowserClassification, BrowserProduct, NativeWindowInfo, OwnedEndpoint, ProcessFingerprint,
 };
+
+/// Foreground activity observed while launching a driver-owned isolated
+/// browser, returned just before `browser_prepare` finishes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IsolatedLaunchForeground {
+    /// The browser came to the front (or raised a window above the user's
+    /// frontmost window) during startup, even if the guard restored the prior
+    /// app or another app took the front before the call returned.
+    pub came_forward: bool,
+    /// The platform's launch guard already restored the prior frontmost app
+    /// after the browser came forward.
+    pub restored_frontmost: bool,
+    /// Whether core may still call [`BrowserPlatform::restore_frontmost_app`]
+    /// if the browser is currently frontmost. `false` when the guard stood
+    /// down after a user or driver focus change, or when the platform already
+    /// finished its own bounded restore pass.
+    pub may_restore: bool,
+}
+
+impl Default for IsolatedLaunchForeground {
+    fn default() -> Self {
+        Self {
+            came_forward: false,
+            restored_frontmost: false,
+            may_restore: true,
+        }
+    }
+}
 
 /// Root process of a driver-owned isolated browser that core launched.
 ///
@@ -43,6 +69,15 @@ pub trait IsolatedBrowserProcess: Send {
     fn with_browser_file_authority(&self, work: &mut dyn FnMut()) -> std::io::Result<()> {
         work();
         Ok(())
+    }
+
+    /// Snapshot (and, on platforms with an in-call launch guard, settle and
+    /// finalize) foreground activity observed during startup. `runtime_pid` is
+    /// `Some` with the attested browser pid when startup succeeded (differing
+    /// from [`Self::id`] after a launcher-stub handoff), or `None` when startup
+    /// failed and no settle wait should run.
+    fn finish_launch_foreground(&mut self, _runtime_pid: Option<i64>) -> IsolatedLaunchForeground {
+        IsolatedLaunchForeground::default()
     }
 }
 
@@ -271,40 +306,14 @@ pub enum BrowserConsentOutcome {
     NotPresent,
 }
 
-/// Visual-only feedback for an already-authorized browser mutation.
-///
-/// This is deliberately separate from input delivery: platform adapters may
-/// animate an agent cursor, but must never synthesize input, activate a
-/// browser, or change whether the browser action succeeds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BrowserVisualActionKind {
-    Click,
-    Type,
-    Hover,
-    RightClick,
-    DoubleClick,
-    Scroll,
-    Drag,
-}
-
-#[derive(Debug, Clone)]
-pub struct BrowserVisualAction {
-    pub session: String,
-    pub window_id: u64,
-    /// Real CDP page target that owns this cursor. Platform adapters may use
-    /// it to keep several session cursors associated with separate tabs.
-    pub cdp_target_id: String,
-    /// Live, non-activating page-visibility proof collected immediately
-    /// before the action. False also covers an unavailable proof so visual
-    /// feedback fails closed instead of appearing over the wrong tab.
-    pub tab_is_active: bool,
-    /// Screen coordinates in the platform-normalized device-independent
-    /// space used by [`NativeWindowInfo::bounds`]. Child-frame or
-    /// untrustworthy geometry intentionally produces no visual point while
-    /// still allowing the platform to update active-tab visibility.
-    pub screen_x: Option<f64>,
-    pub screen_y: Option<f64>,
-    pub kind: BrowserVisualActionKind,
+/// A live watch from [`BrowserPlatform::watch_browser_foreground`] or
+/// [`BrowserPlatform::guard_background_attach`]. Dropping it stops the watch.
+pub trait BrowserForegroundWatch: Send {
+    /// Stop the watch and say whether the browser came to the front while it
+    /// ran, even if it lost the front again (the background guard put the
+    /// user's app back, or the user switched away). Nothing the watch does
+    /// after this returns can change the answer.
+    fn finish(self: Box<Self>) -> bool;
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -323,8 +332,9 @@ pub struct PrepareSideEffects {
     pub focused_setup_address_field: bool,
     pub foregrounded_window: bool,
     pub injected_global_input: bool,
-    /// A foreground attachment left the browser in front, and the app that
-    /// was in front before the call was brought back.
+    /// A foreground attachment or isolated browser launch brought the browser
+    /// to the front, and the app that was in front before the call was brought
+    /// back.
     pub restored_frontmost_app: bool,
 }
 
@@ -350,6 +360,17 @@ pub trait BrowserPlatform: Send + Sync {
             super::refusal::BrowserRefusalCode::BrowserRouteUnavailable,
             "no supported installed Chromium executable is available for isolated launch",
         ))
+    }
+
+    /// Where the machine's administrator forces extensions on `executable`
+    /// through managed browser policy, if anywhere: the admin-only policy
+    /// file, preference domain or registry key that does it (see
+    /// [`super::managed_policy::policy_forces_extensions`]). Only policy a
+    /// standard user cannot write counts. When it returns `Some`, the
+    /// isolated launch leaves extensions and background networking on so the
+    /// browser installs them. The default reports none.
+    fn managed_extension_policy(&self, _executable: &str) -> Option<String> {
+        None
     }
 
     /// Spawn the driver-owned isolated browser that core fully configured in
@@ -399,7 +420,8 @@ pub trait BrowserPlatform: Send + Sync {
     /// consent prompt. `None` (the default) means attachment needs no
     /// background check. When this returns `Some` and the browser is not the
     /// frontmost app, a background `browser_prepare` refuses with
-    /// `background_unavailable` before discovery, setup or connection.
+    /// `background_unavailable` before setup or a WebSocket connection.
+    /// Products without automatic setup first need a discoverable endpoint.
     fn existing_profile_attach_background_limitation(&self) -> Option<&'static str> {
         None
     }
@@ -416,7 +438,20 @@ pub trait BrowserPlatform: Send + Sync {
         &self,
         _browser_pid: i64,
         _window_id: u64,
-    ) -> Option<Box<dyn std::any::Any + Send>> {
+    ) -> Option<Box<dyn BrowserForegroundWatch>> {
+        None
+    }
+
+    /// Watch whether `browser_pid` comes to the front during an
+    /// existing-profile attachment, so the result reports it even when the
+    /// browser loses the front before the call returns. A browser already in
+    /// front when the watch starts has not come forward unless it is
+    /// activated again. `None` (the default) leaves the guard's own report
+    /// and the end-of-call [`Self::frontmost_app_pid`] check.
+    fn watch_browser_foreground(
+        &self,
+        _browser_pid: i64,
+    ) -> Option<Box<dyn BrowserForegroundWatch>> {
         None
     }
 
@@ -432,12 +467,6 @@ pub trait BrowserPlatform: Send + Sync {
         false
     }
 
-    /// Best-effort, visual-only feedback for an authorized browser action.
-    /// The default is a no-op so platforms without an agent-cursor overlay do
-    /// not change behavior. Implementations must not deliver input or alter
-    /// focus/z-order; failures are intentionally not part of browser results.
-    async fn visualize_browser_action(&self, _action: BrowserVisualAction) {}
-
     /// Classify `pid`: is it a browser, which engine family, can it do
     /// CDP at all. Must not have side effects.
     async fn classify_browser(&self, pid: i64) -> Result<BrowserClassification, BrowserRefusal>;
@@ -450,6 +479,17 @@ pub trait BrowserPlatform: Send + Sync {
         pid: i64,
         window_id: u64,
     ) -> Result<NativeWindowInfo, BrowserRefusal>;
+
+    /// A complete snapshot of the process's titled native browser surfaces.
+    /// Every entry must carry exact geometry and ownership. Used only to
+    /// resolve same-bounds ambiguity; platforms unable to attest the complete
+    /// set return None and retain the existing conservative refusal.
+    async fn native_windows(
+        &self,
+        _pid: i64,
+    ) -> Result<Option<Vec<NativeWindowInfo>>, BrowserRefusal> {
+        Ok(None)
+    }
 
     /// Prove whether `window_id` is the only native top-level window owned by
     /// `pid`. `Some(true)` is an exact platform-attested cardinality proof;
@@ -488,6 +528,11 @@ pub trait BrowserPlatform: Send + Sync {
             .filter(|endpoint| endpoint.ws_url == expected_ws_url))
     }
 
+    /// Native observations and approved UI actions for Chromium profiles.
+    fn native_profile(&self) -> Option<&dyn super::profile::NativeProfile> {
+        None
+    }
+
     /// Discover an endpoint while handling an explicitly approved
     /// existing-profile request. The default is the ordinary side-effect-free
     /// discovery path. Platforms may additionally return a uniquely proven
@@ -496,8 +541,12 @@ pub trait BrowserPlatform: Send + Sync {
     async fn discover_existing_profile_endpoint(
         &self,
         pid: i64,
-    ) -> Result<Option<OwnedEndpoint>, BrowserRefusal> {
-        self.discover_owned_endpoint(pid).await
+        product: BrowserProduct,
+    ) -> super::profile::Discovery {
+        match self.native_profile() {
+            Some(native) => super::profile::discover(native, pid, product, true).await,
+            None => self.discover_owned_endpoint(pid).await,
+        }
     }
 
     /// Re-prove an endpoint that was already claimed under an existing-profile
@@ -507,9 +556,13 @@ pub trait BrowserPlatform: Send + Sync {
     async fn reprove_existing_profile_endpoint(
         &self,
         pid: i64,
-        _expected_ws_url: &str,
-    ) -> Result<Option<OwnedEndpoint>, BrowserRefusal> {
-        self.discover_existing_profile_endpoint(pid).await
+        product: BrowserProduct,
+        expected_ws_url: &str,
+    ) -> super::profile::Discovery {
+        match self.native_profile() {
+            Some(native) => super::profile::reprove(native, pid, product, expected_ws_url).await,
+            None => self.discover_existing_profile_endpoint(pid, product).await,
+        }
     }
 
     /// Enable an existing Chromium profile's browser-owned DevTools endpoint
@@ -518,22 +571,15 @@ pub trait BrowserPlatform: Send + Sync {
     /// must not restart the browser or modify profile files.
     async fn setup_existing_profile_endpoint(
         &self,
-        _request: ExistingProfileSetupRequest,
-    ) -> Result<ExistingProfileSetupOutcome, BrowserRefusal> {
-        Err(BrowserRefusal::new(
-            super::refusal::BrowserRefusalCode::BrowserRequiresSetup,
-            "automatic existing-profile endpoint setup is not proven on this platform",
-        ))
-    }
-
-    /// Commit a setup transition after core has protocol-proven and claimed
-    /// the correlated browser endpoint. Implementations use this boundary to
-    /// close only the exact temporary setup tab they opened.
-    async fn commit_existing_profile_setup(
-        &self,
-        _request: ExistingProfileSetupRequest,
-    ) -> Result<bool, BrowserRefusal> {
-        Ok(false)
+        request: ExistingProfileSetupRequest,
+    ) -> Result<super::setup::PendingSetup, BrowserRefusal> {
+        let native = self.native_profile().ok_or_else(|| {
+            BrowserRefusal::new(
+                super::refusal::BrowserRefusalCode::BrowserRequiresSetup,
+                "automatic existing-profile endpoint setup is not proven on this platform",
+            )
+        })?;
+        super::setup::begin(native, request).await
     }
 
     /// Restore a browser-owned remote-debugging setting that Cua enabled for
@@ -546,15 +592,18 @@ pub trait BrowserPlatform: Send + Sync {
         Ok(false)
     }
 
-    /// Roll back a setup transition that core could not safely claim. The
-    /// adapter must preserve `error`, adding exact cleanup evidence where
-    /// useful, and must never act on an unproven current tab or control.
-    async fn abort_existing_profile_setup(
+    /// Close the browser-owned connection prompt that a DevTools connection
+    /// the driver has abandoned left on screen. The browser keeps that prompt
+    /// after the connection closes, and answering it then attaches nothing, so
+    /// leaving it would only invite a person to approve a dead request. Must
+    /// use the same exact prompt matching as consent handling and only ever
+    /// choose the prompt's cancel action. Returns whether a prompt was closed.
+    async fn dismiss_abandoned_existing_profile_consent(
         &self,
-        _request: ExistingProfileSetupRequest,
-        error: BrowserRefusal,
-    ) -> BrowserRefusal {
-        error
+        _pid: i64,
+        _window_id: u64,
+    ) -> Result<bool, BrowserRefusal> {
+        Ok(false)
     }
 
     /// Handle one pending browser-owned connection prompt. Implementations
@@ -581,7 +630,28 @@ pub trait BrowserPlatform: Send + Sync {
     async fn prepare_endpoint(
         &self,
         request: PrepareRequest,
-    ) -> Result<PrepareOutcome, BrowserRefusal>;
+    ) -> Result<PrepareOutcome, BrowserRefusal> {
+        let Some(pid) = request.pid else {
+            return Err(BrowserRefusal::new(
+                super::refusal::BrowserRefusalCode::BrowserRequiresSetup,
+                "pid-free isolated launch is handled by shared core",
+            ));
+        };
+        if let Some(endpoint) = self.discover_owned_endpoint(pid).await? {
+            return Ok(PrepareOutcome {
+                action: PrepareAction::AlreadyPrepared,
+                prepared_pid: Some(endpoint.ownership.owner_pid),
+                endpoint: Some(endpoint),
+                message: "An owned loopback DevTools endpoint is already available.".to_owned(),
+                side_effects: Default::default(),
+                attachment: None,
+            });
+        }
+        Err(BrowserRefusal::new(
+            super::refusal::BrowserRefusalCode::BrowserRequiresSetup,
+            "No owned endpoint is available. Acting setup is handled by shared core only for a verified driver-owned isolated profile.",
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -616,12 +686,12 @@ mod tests {
             "platform-linux/src/browser_platform.rs",
             &[
                 (
-                    "spawn_isolated_browser",
-                    "the driver launches the isolated browser with its own credentials",
+                    "native_windows",
+                    "no complete native peer snapshot is supplied; ambiguous binds retain their refusal",
                 ),
                 (
-                    "security_prompt_open",
-                    "isolated launches pass --password-store=basic, so no keyring prompt is raised",
+                    "spawn_isolated_browser",
+                    "the driver launches the isolated browser with its own credentials",
                 ),
                 (
                     "existing_profile_attach_background_limitation",
@@ -630,6 +700,10 @@ mod tests {
                 (
                     "guard_background_attach",
                     "only consulted when an attach background limitation is declared",
+                ),
+                (
+                    "watch_browser_foreground",
+                    "not implemented: a foreground attachment leaves the browser in front",
                 ),
                 (
                     "frontmost_app_pid",
@@ -649,10 +723,6 @@ mod tests {
             "platform-macos/src/browser/platform.rs",
             &[
                 (
-                    "spawn_isolated_browser",
-                    "the driver launches the isolated browser with its own credentials",
-                ),
-                (
                     "discover_spawned_endpoint",
                     "the spawned browser owns its listener; launcher handoff is Windows-only",
                 ),
@@ -661,6 +731,10 @@ mod tests {
         (
             "platform-windows/src/browser_platform.rs",
             &[
+                (
+                    "native_windows",
+                    "no complete native peer snapshot is supplied; ambiguous binds retain their refusal",
+                ),
                 (
                     "security_prompt_open",
                     "Chromium protects its Safe Storage key with DPAPI, which shows no prompt",
@@ -678,12 +752,8 @@ mod tests {
                     "only consulted when an attach background limitation is declared",
                 ),
                 (
-                    "frontmost_app_pid",
-                    "not implemented: a foreground attachment leaves the browser in front",
-                ),
-                (
-                    "restore_frontmost_app",
-                    "not implemented: a foreground attachment leaves the browser in front",
+                    "watch_browser_foreground",
+                    "not implemented: isolated launches use the spawn guard and end-of-call frontmost checks",
                 ),
             ],
         ),
@@ -738,7 +808,7 @@ mod tests {
             .map(|(name, _)| name.as_str())
             .collect();
         assert!(
-            defaulted.contains("visualize_browser_action")
+            defaulted.contains("standalone_trusted_input_background_limitation")
                 && defaulted.contains("discover_spawned_endpoint"),
             "trait parse lost known defaulted methods: {defaulted:?}"
         );
@@ -756,8 +826,18 @@ mod tests {
                 .copied()
                 .filter(|name| !overridden.contains(*name))
                 .collect();
-            let declared: std::collections::BTreeSet<_> =
-                accepted.iter().map(|(name, _)| *name).collect();
+            // All native adapters opt into the shared discovery and setup
+            // policy. New optional methods still require a per-OS decision.
+            let declared: std::collections::BTreeSet<_> = accepted
+                .iter()
+                .map(|(name, _)| *name)
+                .chain([
+                    "discover_existing_profile_endpoint",
+                    "reprove_existing_profile_endpoint",
+                    "setup_existing_profile_endpoint",
+                    "prepare_endpoint",
+                ])
+                .collect();
             assert_eq!(
                 left_default, declared,
                 "{path}: the BrowserPlatform defaults it leaves in place must match its \

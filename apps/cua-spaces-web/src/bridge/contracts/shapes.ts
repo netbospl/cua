@@ -836,7 +836,13 @@ const LocalStatusShape = ref(
     fix: optNull(
       ref(
         "RuntimeFix",
-        obj<RuntimeFix>()({ action: nullable(oneOf("install-docker", "start-docker")), label: str, note: nullable(str), busy: bool, termsUrl: nullable(str) }),
+        obj<RuntimeFix>()({
+          action: nullable(oneOf("setup-wsl", "restart-app", "open-windows-features")),
+          label: str,
+          note: nullable(str),
+          busy: bool,
+          termsUrl: nullable(str),
+        }),
       ),
     ),
     hostArch: opt(str),
@@ -882,6 +888,7 @@ const createOptions = (strict: boolean) =>
     env: strict ? (WizardEnvShape as never) : optNull(WizardEnvShape),
     macosVmsRunning: optNull(num),
     pending: opt(bool),
+    hostsError: optNull(str),
   });
 const NewSpaceOptionsShape = ref("NewSpaceOptions", createOptions(false));
 
@@ -1904,6 +1911,8 @@ export const OP_SHAPES: Record<OpName, Schema> = {
   "notifications.list": list(NotificationShape),
   "notifications.markAllRead": nul,
   "notifications.markRead": nul,
+  "notifications.delete": nul,
+  "notifications.deleteAll": nul,
 
   "telemetry.track": nul,
   "telemetry.linkNotice": nullable(LinkNoticeShape),
@@ -2360,6 +2369,8 @@ export const WEBKIT_SHAPES: Partial<Record<WebkitMethod, Schema>> = {
   "notifications.list": list(NotificationShape),
   "notifications.markAllRead": nul,
   "notifications.markRead": nul,
+  "notifications.delete": nul,
+  "notifications.deleteAll": nul,
   "telemetry.track": nul,
   "telemetry.linkNotice": nullable(LinkNoticeShape),
   "telemetry.acknowledgeLinkNotice": nul,

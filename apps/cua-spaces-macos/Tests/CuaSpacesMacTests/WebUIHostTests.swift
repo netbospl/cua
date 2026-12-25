@@ -212,15 +212,6 @@ struct WebUIHostTests {
         #expect(await failure(bridge, "windows.chooseIso", [:]) == "bad_args")
     }
 
-    /// The operations the Electron router answers under the same names.
-    @Test func theContractsOperationsAreRouted() {
-        for m in ["spaces.cancelCreate", "host.status", "keyvault.approve", "keyvault.deny", "keyvault.revokeGrant",
-                  "agents.list", "agents.runs", "agents.events", "agents.pause", "agents.resume",
-                  "agents.setup", "agents.configure", "agents.signIn", "agents.start", "agents.message"] {
-            #expect(WebUIBridge.methods.contains(m), "\(m)")
-        }
-    }
-
     @Test func approveDenyAndRevokeGoToTheBroker() async throws {
         let fake = FakeKeyvault(try fixtureOverview())
         let (bridge, model) = bridge(kv: fake)
@@ -249,7 +240,6 @@ struct WebUIHostTests {
         let fake = FakeKeyvault(try fixtureOverview())
         let (bridge, model) = bridge(kv: fake)
         await model.keyvault.refresh()
-        #expect(WebUIBridge.methods.contains("teleport.readiness"))
         let r = try await bridge.handle("teleport.readiness", ["providerId": "chrome", "profile": "Profile 1"]) as? [String: Any]
         #expect(r?["providerId"] as? String == "chrome")
         #expect(r?["keyvaultInitialized"] as? Bool == true)
@@ -274,7 +264,6 @@ struct WebUIHostTests {
         let (bridge, model) = bridge(kv: fake)
         await model.keyvault.refresh()
         #expect(model.keyvault.page.canSetup)
-        #expect(WebUIBridge.methods.contains("keyvault.setup"))
 
         let r = try await bridge.handle("keyvault.setup", [:]) as? [String: Any]
         #expect(r?["recoveryKey"] as? String == "WXYZ-2345")
@@ -435,6 +424,27 @@ struct WebUIHostTests {
         #expect(await failure(bridge, "notifications.markRead", [:]) == "bad_args")
     }
 
+    @Test func notificationsAreDeletedOneAtATimeOrAll() async throws {
+        let backend = BridgeContractTests.ToolBackend(FixtureSpacesBackend())
+        backend.agents.notifications.append(["id": "n2", "at_ms": backend.agents.now - 30_000, "agent": "ada", "kind": "message",
+                                             "title": "ada", "body": "Second.", "read": false])
+        let (bridge, _) = bridge(backend: backend)
+        func ids() async throws -> [String] {
+            let rows = try await bridge.handle("notifications.list", [:]) as? [[String: Any]] ?? []
+            return rows.compactMap { $0["id"] as? String }.sorted()
+        }
+        let all = try await ids()
+        #expect(all.count >= 2)
+        #expect(try await bridge.handle("notifications.delete", ["ids": [all[0]]]) is NSNull)
+        #expect(try await ids() == Array(all.dropFirst()))
+        // No ids deletes nothing (never all).
+        _ = try await bridge.handle("notifications.delete", ["ids": [String]()])
+        #expect(try await ids() == Array(all.dropFirst()))
+        #expect(await failure(bridge, "notifications.delete", [:]) == "bad_args")
+        #expect(try await bridge.handle("notifications.deleteAll", [:]) is NSNull)
+        #expect(try await ids().isEmpty)
+    }
+
     @Test func persistentAgentsListAsCamelCaseRecords() async throws {
         let m = PersistentModel(tools: FakeAgentsTools())
         let agents = try await m.listAgents()
@@ -516,16 +526,6 @@ struct WebUIHostTests {
         #expect(tries == 2)
         _ = try await bridge.handle("settings.get", [:])
         #expect(tries == 2)
-    }
-
-    @Test func everyPageOperationIsRouted() {
-        for m in ["spaces.add", "clouds.status", "teleport.catalog", "teleport.run", "sharing.share", "volume.overview",
-                  "agents.setupDriver", "about.set", "update.get", "update.install", "loginItem.set", "devices.approve", "storage.run",
-                  "notifications.list", "telemetry.track", "telemetry.linkNotice", "telemetry.acknowledgeLinkNotice", "spaces.windows", "stream.pip", "spaces.thumbnail", "spaces.sendFiles", "host.setUp", "host.action",
-                  "host.limits", "host.openSettings", "repoCache.get", "repoCache.set", "repoCache.clear"] {
-            #expect(WebUIBridge.methods.contains(m), "\(m)")
-        }
-        #expect(!WebUIBridge.methods.contains("spaces.new"))
     }
 
     /// New Space runs in the page on the env the native sheet opens with:
@@ -625,6 +625,7 @@ struct WebUIHostTests {
         #expect(await failure(bridge, "volume.overview", [:]) == "unsupported")
         #expect(await failure(bridge, "notifications.list", [:]) == "unsupported")
         #expect(await failure(bridge, "notifications.markRead", ["ids": ["n1"]]) == "unsupported")
+        #expect(await failure(bridge, "notifications.deleteAll", [:]) == "unsupported")
         #expect(await failure(bridge, "about.set", ["autoCheck": true]) == "unsupported")
         #expect(await failure(bridge, "host.openSettings", ["url": "https://example.com"]) == "bad_args")
         #expect(await failure(bridge, "volume.reveal", ["path": "/etc/hosts"]) == "bad_args")

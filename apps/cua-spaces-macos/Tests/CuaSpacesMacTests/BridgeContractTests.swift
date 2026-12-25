@@ -173,7 +173,7 @@ struct BridgeContractTests {
         func controlService(id: String, name: String, action: String) async throws {
             try await inner.controlService(id: id, name: name, action: action)
         }
-        func hosts() async -> [AppSpaceHost] { await inner.hosts() }
+        func hosts() async throws -> [AppSpaceHost] { try await inner.hosts() }
         func reportedHostname(id: String) -> String? { inner.reportedHostname(id: id) }
         func add(url: String, token: String?, name: String?) async throws { try await inner.add(url: url, token: token, name: name) }
         func remove(id: String, removeOnly: Bool) async throws { try await inner.remove(id: id, removeOnly: removeOnly) }
@@ -319,6 +319,7 @@ struct BridgeContractTests {
             ("devices.revokePairingCode", ["id": "pc_fixture1"]),
             ("storage.get", [:]), ("storage.run", ["request": ["kind": "clear-cache"]]),
             ("notifications.list", [:]), ("notifications.markRead", ["ids": ["n1"]]), ("notifications.markAllRead", [:]),
+            ("notifications.delete", ["ids": ["n1"]]), ("notifications.deleteAll", [:]),
             ("telemetry.track", ["signals": [["type": "step", "step": "app_launched", "ok": true]]]),
             ("telemetry.linkNotice", [:]), ("telemetry.acknowledgeLinkNotice", [:]), ("crashReporting.config", [:]),
             ("spaces.usage", ["spaceId": space]), ("spaces.reach", ["spaceId": space]), ("spaces.windows", ["spaceId": space]),
@@ -540,6 +541,9 @@ struct BridgeContractTests {
         #expect(JSONShape.validate(schema, routed, defs: defs) == [])
         let ready = try Self.json(WebUIBridge.createOptions(env: await model.newSpaceEnv(), macosVmsRunning: 1, pending: false))
         #expect(JSONShape.validate(schema, ready, defs: defs) == [])
+        let failed = try Self.json(WebUIBridge.createOptions(env: await model.newSpaceEnv(), macosVmsRunning: nil, pending: false,
+                                                             hostsError: "Could not load your other computers: timed out"))
+        #expect(JSONShape.validate(schema, failed, defs: defs) == [])
         // Such an answer fails.
         let broken: [String: Any] = ["local": NSNull(), "gpus": NSNull(), "experiments": [:], "maxCpus": 8]
         #expect(JSONShape.validate(schema, broken, defs: defs).sorted() == ["$.env: missing", "$.local: expected object, got null"])

@@ -74,18 +74,23 @@ pub fn set_classified_screenshot_fn(
     let _ = SCREENSHOT_FN.set(Box::new(f));
 }
 
-// ── Platform click-marker callback ───────────────────────────────────────────
-//
-// Takes (png_bytes, cx, cy) and returns modified PNG bytes with a red crosshair
-// at (cx, cy), or None if drawing fails. Used to produce click.png alongside
-// before.png when a click-family tool is recorded, producing click.png.
-
-type ClickMarkerFnBox = Box<dyn Fn(&[u8], f64, f64) -> Option<Vec<u8>> + Send + Sync>;
-static CLICK_MARKER_FN: OnceLock<ClickMarkerFnBox> = OnceLock::new();
-
-/// Register the platform-specific click-marker callback. Call once at startup.
-pub fn set_click_marker_fn(f: impl Fn(&[u8], f64, f64) -> Option<Vec<u8>> + Send + Sync + 'static) {
-    let _ = CLICK_MARKER_FN.set(Box::new(f));
+/// Encode a native accessibility walk without repeating its wire format in
+/// the platform hooks.
+pub fn app_state_json(
+    pid: i64,
+    window_id: u64,
+    element_count: usize,
+    tree_markdown: &str,
+    walk: &crate::walk_budget::WalkOutcome,
+) -> Option<Vec<u8>> {
+    let mut payload = serde_json::json!({
+        "pid": pid,
+        "window_id": window_id,
+        "element_count": element_count,
+        "tree_markdown": tree_markdown,
+    });
+    walk.apply(&mut payload);
+    serde_json::to_vec_pretty(&payload).ok()
 }
 
 // ── Platform AX-snapshot callback ────────────────────────────────────────────
@@ -185,6 +190,10 @@ struct StateCapture {
     not_applicable: bool,
     /// Shared walk fields copied from the payload for the evidence manifest.
     walk: Option<serde_json::Map<String, Value>>,
+    /// Classification of each attempt that failed and was retried, in order,
+    /// so the evidence says a retry happened rather than hiding it. The
+    /// published attempt count is one more than its length.
+    retried_after: Vec<&'static str>,
 }
 
 impl StateCapture {
@@ -320,13 +329,69 @@ fn run_state_hook(
     }
 }
 
+/// Most walk attempts per phase. A single transient accessibility timeout (an
+/// application's main loop busy for a moment, for example a Chromium helper
+/// window while the screen is being recorded) must not cost the turn its
+/// evidence; a failure that persists across all attempts still does.
+pub const STATE_CAPTURE_MAX_ATTEMPTS: u32 = 3;
+
+/// Pause before retry number `n` (1-based): 150 ms, then 300 ms.
+const STATE_CAPTURE_RETRY_BACKOFF: Duration = Duration::from_millis(150);
+
+/// Budget for attempt `attempt` (0-based): doubles each retry, capped at the
+/// tool-wide maximum, so a retry gives a slow provider longer to answer.
+fn retry_budget(base: StateCaptureBudget, attempt: u32) -> StateCaptureBudget {
+    StateCaptureBudget {
+        timeout_ms: base
+            .timeout_ms
+            .saturating_mul(1u64 << attempt.min(8))
+            .min(crate::tool_schema::TIMEOUT_MS_MAX.max(base.timeout_ms)),
+    }
+}
+
+/// Run the state hook, retrying with bounded backoff and a longer budget when
+/// the walk comes back empty (`capture_failed`). A hung provider
+/// (`state_capture_timeout`) or a walk already in flight (`state_capture_busy`)
+/// is not retried: the first would only stack abandoned threads, the second
+/// is answered by the walk that is still running. Shared by every platform.
+fn capture_state_with_retry(
+    hook: &AxSnapshotFn,
+    window_id: Option<u64>,
+    pid: Option<i64>,
+    budget: StateCaptureBudget,
+    backoff: Duration,
+) -> StateCapture {
+    let mut retried_after = Vec::new();
+    for attempt in 0..STATE_CAPTURE_MAX_ATTEMPTS {
+        let mut capture =
+            run_state_hook(hook.clone(), window_id, pid, retry_budget(budget, attempt));
+        let retryable = capture.bytes.is_none() && capture.classification == Some("capture_failed");
+        if !retryable || attempt + 1 == STATE_CAPTURE_MAX_ATTEMPTS {
+            capture.retried_after = retried_after;
+            return capture;
+        }
+        tracing::warn!(
+            target: "recording",
+            "application-state capture attempt {} of {STATE_CAPTURE_MAX_ATTEMPTS} for pid {} \
+             returned no tree; retrying",
+            attempt + 1,
+            pid.unwrap_or(-1)
+        );
+        retried_after.push("capture_failed");
+        std::thread::sleep(backoff * (attempt + 1));
+    }
+    unreachable!("the loop returns on its last attempt")
+}
+
 fn capture_state(
     window_id: Option<u64>,
     pid: Option<i64>,
     budget: StateCaptureBudget,
 ) -> StateCapture {
     match AX_SNAPSHOT_FN.get() {
-        Some(hook) => run_state_hook(hook.clone(), window_id, pid, budget),
+        Some(hook) => {
+            capture_state_with_retry(hook, window_id, pid, budget, STATE_CAPTURE_RETRY_BACKOFF)
+        }
         None => StateCapture::default(),
     }
 }
@@ -354,9 +419,7 @@ pub const STATE_SKIPPED_PREDICTION_MISSED: &str = "skipped_predicted_refusal";
 // ── Platform element-bounds callback ─────────────────────────────────────────
 //
 // Resolves an element_index to its center point in window-local screenshot
-// pixels (the same coordinate space as the existing `(cx, cy)` arg to
-// `CLICK_MARKER_FN`). Used so click.png is also written on element-indexed
-// clicks, not just pixel-addressed ones.
+// pixels so element clicks also get a marker.
 
 type ElementBoundsFnBox =
     Box<dyn Fn(i64, &Value, bool) -> Option<(u64, Option<(f64, f64)>)> + Send + Sync>;
@@ -365,7 +428,33 @@ static ELEMENT_BOUNDS_FN: OnceLock<ElementBoundsFnBox> = OnceLock::new();
 type PixelPointFnBox =
     Box<dyn Fn(&Value, Option<u64>, Option<i64>, f64, f64) -> Option<(f64, f64)> + Send + Sync>;
 
-/// Register the platform-specific element-bounds resolver. Args: (window_id, pid, element_index).
+/// Resolve the same retained target as input dispatch. Metadata-only evidence
+/// never queries geometry, and a missing point still identifies the window.
+pub fn recorded_element<S: crate::snapshot_store::SnapshotPayload>(
+    pid: i32,
+    args: &Value,
+    capture_point: bool,
+    point: impl FnOnce(u64, usize, S::Element) -> Option<(f64, f64)>,
+) -> Option<(u64, Option<(f64, f64)>)> {
+    let store = crate::snapshot_store::current_runtime_store::<S>()?;
+    let crate::element_token::ResolvedElement::Element {
+        window_id,
+        element_index,
+        element,
+        ..
+    } = store.resolve(pid, args).ok()?
+    else {
+        return None;
+    };
+    Some((
+        window_id,
+        capture_point
+            .then(|| point(window_id, element_index, element))
+            .flatten(),
+    ))
+}
+
+/// Register the platform-specific conversion to window-local screenshot pixels.
 pub fn set_element_bounds_fn(
     f: impl Fn(i64, &Value, bool) -> Option<(u64, Option<(f64, f64)>)> + Send + Sync + 'static,
 ) {
@@ -379,10 +468,19 @@ struct TurnCapture {
     screenshot_classification: Option<&'static str>,
 }
 
+/// The one dispatch-click capture a turn may attempt. `Pending` means no
+/// eligible dispatch tried it, so the turn keeps its pre-action evidence;
+/// `Failed` never falls back to that evidence.
 #[derive(Default)]
-struct DispatchClickCapture {
-    image: Option<(Vec<u8>, f64, f64)>,
-    failure: Option<&'static str>,
+enum DispatchClickCapture {
+    #[default]
+    Pending,
+    Captured {
+        png: Vec<u8>,
+        x: f64,
+        y: f64,
+    },
+    Failed(&'static str),
 }
 
 struct DispatchClickScope {
@@ -409,16 +507,18 @@ pub fn capture_dispatch_click_target(
             return;
         }
         let mut retained = scope.capture.lock().unwrap();
-        if retained.image.is_some() || retained.failure.is_some() {
+        if !matches!(*retained, DispatchClickCapture::Pending) {
             return;
         }
-        match capture() {
+        // Callers are async tool handlers; the capture is a synchronous
+        // screenshot, so it must not hold the runtime worker.
+        *retained = match crate::blocking::run_blocking_section(capture) {
             Some((png, x, y)) if point_in_image(&png, x, y) => {
-                retained.image = Some((png, x, y));
+                DispatchClickCapture::Captured { png, x, y }
             }
-            Some(_) => retained.failure = Some("invalid_capture"),
-            None => retained.failure = Some("capture_failed"),
-        }
+            Some(_) => DispatchClickCapture::Failed("invalid_capture"),
+            None => DispatchClickCapture::Failed("capture_failed"),
+        };
     });
 }
 
@@ -675,12 +775,12 @@ impl RecordingInner {
             Some(meta) => video_session_payload(true, None, Some(meta)),
             None => video_session_payload(false, self.last_error.as_deref(), None),
         };
-        let session_payload = serde_json::json!({
-            "schema_version": 1,
-            "started_at_monotonic_ms": live.started_at_ms,
-            "video": video_block,
-            "cursor": { "present": cursor_samples > 0, "sample_count": cursor_samples }
-        });
+        let session_payload = session_manifest(
+            live.started_at_ms,
+            video_block,
+            cursor_samples > 0,
+            cursor_samples,
+        );
         let _ = write_json_atomic(&live.dir.join("session.json"), &session_payload);
         self.recorder = Recorder::Idle {
             last_video: video_meta,
@@ -859,12 +959,12 @@ impl RecordingSession {
         // stop. We mark `present` based on whether ffmpeg actually started,
         // not just whether the caller asked for video.
         let started_at_ms = now_ms();
-        let session_payload = serde_json::json!({
-            "schema_version": 1,
-            "started_at_monotonic_ms": started_at_ms,
-            "video": video_session_payload(video.is_some(), video_error.as_deref(), None),
-            "cursor": { "present": cursor.is_some(), "sample_count": 0 }
-        });
+        let session_payload = session_manifest(
+            started_at_ms,
+            video_session_payload(video.is_some(), video_error.as_deref(), None),
+            cursor.is_some(),
+            0,
+        );
         let _ = write_json_atomic(&dir.join("session.json"), &session_payload);
 
         inner.generation = inner.generation.wrapping_add(1);
@@ -1011,13 +1111,8 @@ impl RecordingSession {
         let args = strip_internal_keys(args).into_owned();
         use crate::tool_args::ArgsExt;
         let pid = args.opt_i64("pid");
-        let element = pid.and_then(|pid| {
-            ELEMENT_BOUNDS_FN.get()?(
-                pid,
-                &args,
-                matches!(tool_name, "click" | "double_click" | "right_click"),
-            )
-        });
+        let click = presses_button(tool_name, &args);
+        let element = pid.and_then(|pid| ELEMENT_BOUNDS_FN.get()?(pid, &args, click));
         let window_id = element
             .map(|(window, _)| window)
             .or_else(|| args.opt_u64("window_id"));
@@ -1069,9 +1164,7 @@ impl RecordingSession {
             state_budget,
             predicted_refusal,
             before,
-            dispatch_click: if capture_visual_state
-                && matches!(tool_name, "click" | "double_click" | "right_click")
-            {
+            dispatch_click: if capture_visual_state && click {
                 window_id.zip(pid).map(|(window_id, pid)| {
                     Arc::new(DispatchClickScope {
                         window_id,
@@ -1220,6 +1313,10 @@ fn capture_after(
     capture_turn(pending.window_id, pending.pid, plan)
 }
 
+fn presses_button(tool_name: &str, args: &Value) -> bool {
+    tool_name == "click" && args["button"] != "none"
+}
+
 fn resolve_click_point(
     tool_name: &str,
     args: &Value,
@@ -1229,7 +1326,7 @@ fn resolve_click_point(
     pixel_point_fn: Option<&PixelPointFnBox>,
 ) -> Option<(f64, f64)> {
     use crate::tool_args::ArgsExt;
-    if !matches!(tool_name, "click" | "double_click" | "right_click") {
+    if !presses_button(tool_name, args) {
         return None;
     }
     match (args.opt_f64("x"), args.opt_f64("y")) {
@@ -1284,6 +1381,19 @@ fn state_status(state: &StateCapture, expected: bool) -> Value {
         // A partial tree is still captured evidence; say where it stopped.
         object.extend(walk.clone());
     }
+    if !state.retried_after.is_empty() {
+        if let Some(object) = status.as_object_mut() {
+            // Honest evidence: this state needed more than one walk.
+            object.insert(
+                "attempts".into(),
+                serde_json::json!(state.retried_after.len() + 1),
+            );
+            object.insert(
+                "retried_after".into(),
+                serde_json::json!(state.retried_after),
+            );
+        }
+    }
     status
 }
 
@@ -1330,18 +1440,18 @@ fn write_evidence_manifest(
             })
         },
     });
-    manifest["click"]["source_image"] = serde_json::json!(if supplemental.image.is_some()
-        || supplemental.failure.is_some()
-    {
-        "click_source.png"
-    } else {
-        "before.png"
-    });
-    if supplemental.image.is_some() || supplemental.failure.is_some() {
-        manifest["click_source"] =
-            capture_status(supplemental.image.is_some(), true, supplemental.failure);
-        if supplemental.image.is_some() {
-            manifest["click_source"]["source_image"] = serde_json::json!("click_source.png");
+    match supplemental {
+        DispatchClickCapture::Pending => {
+            manifest["click"]["source_image"] = serde_json::json!("before.png");
+        }
+        DispatchClickCapture::Captured { .. } => {
+            manifest["click"]["source_image"] = serde_json::json!("click_source.png");
+            manifest["click_source"] =
+                serde_json::json!({"status": "captured", "source_image": "click_source.png"});
+        }
+        DispatchClickCapture::Failed(reason) => {
+            manifest["click"]["source_image"] = serde_json::json!("click_source.png");
+            manifest["click_source"] = capture_status(false, true, Some(*reason));
         }
     }
     write_json_atomic(&turn_dir.join("evidence.json"), &manifest)
@@ -1466,21 +1576,12 @@ fn write_turn_with_after(
     let supplemental = dispatch_click
         .map(|scope| std::mem::take(&mut *scope.capture.lock().unwrap()))
         .unwrap_or_default();
-    let click_source = supplemental
-        .image
-        .as_ref()
-        .map(|(png, _, _)| png.as_slice());
-    let click_point = supplemental
-        .image
-        .as_ref()
-        .map(|(_, x, y)| (*x, *y))
-        .or_else(|| {
-            supplemental
-                .failure
-                .is_none()
-                .then_some(click_point)
-                .flatten()
-        });
+    let (click_source, click_point) = match &supplemental {
+        DispatchClickCapture::Pending => (None, click_point),
+        DispatchClickCapture::Captured { png, x, y } => (Some(png.as_slice()), Some((*x, *y))),
+        DispatchClickCapture::Failed(_) => (None, None),
+    };
+    let capture_attempted = !matches!(supplemental, DispatchClickCapture::Pending);
     let marker_source = click_source.or(before.screenshot.as_deref());
     // Offscreen accessibility bounds can be sentinel coordinates. Only a
     // point inside a readable pre-action image can ground a spatial marker.
@@ -1498,7 +1599,7 @@ fn write_turn_with_after(
         };
     std::fs::create_dir_all(&turn_dir)?;
     let now = now_ms();
-    let click_family = matches!(tool_name.as_str(), "click" | "double_click" | "right_click");
+    let click_family = presses_button(&tool_name, &args);
     let action_refused = action_record
         .is_some_and(|record| record.effect == crate::action_record::ActionEffect::Refused);
     let refused_before_target_resolution = click_family
@@ -1530,22 +1631,21 @@ fn write_turn_with_after(
     if let Some((cx, cy)) = click_point {
         payload["click_point"] = serde_json::json!({"x": cx, "y": cy});
     }
-    if click_source.is_some() || supplemental.failure.is_some() {
+    if capture_attempted {
         payload["click_point_image"] = serde_json::json!("click_source.png");
     }
     if let Some(action_record) = action_record {
         payload["action_truth"] = action_record.debug_json();
     }
     // The result summary and action truth can echo typed text back, so the
-    // whole file is scrubbed. `redacted` marks a turn whose arguments lost a
-    // value, which replay cannot re-invoke as recorded.
+    // whole file is scrubbed. `redacted` marks a turn whose arguments lost a value.
     let arguments_redacted = redactions.scrub_json(&mut payload["arguments"]);
     redactions.scrub_json(&mut payload);
     if arguments_redacted {
         payload["redacted"] = Value::Bool(true);
     }
-    let semantic_without_point =
-        supplemental.failure.is_none() && semantic_action_without_point(&payload);
+    let semantic_without_point = !matches!(supplemental, DispatchClickCapture::Failed(_))
+        && semantic_action_without_point(&payload);
     let click_expected = click_family
         && !refused_before_target_resolution
         && !refused_before_dispatch
@@ -1569,10 +1669,8 @@ fn write_turn_with_after(
     // after the modal HWND has closed.
     let mut click_captured = false;
     if click_expected {
-        if let (Some((cx, cy)), Some(screenshot), Some(marker)) =
-            (click_point, marker_source, CLICK_MARKER_FN.get())
-        {
-            if let Some(click_png) = marker(screenshot, cx, cy) {
+        if let (Some((cx, cy)), Some(screenshot)) = (click_point, marker_source) {
+            if let Ok(click_png) = crate::image_utils::crosshair_png_bytes(screenshot, cx, cy) {
                 std::fs::write(turn_dir.join("click.png"), click_png)?;
                 click_captured = true;
             }
@@ -1632,6 +1730,25 @@ fn iso8601_utc_from_unix_ms(ms: u64) -> String {
         t.second(),
         t.millisecond()
     )
+}
+
+/// Build `session.json`. `started_at_ms` is the wall-clock start in Unix
+/// epoch milliseconds, captured once in `start` and written unchanged on
+/// stop. `started_at_unix_ms` names it correctly; `started_at_monotonic_ms`
+/// carries the same value for readers of the original schema.
+fn session_manifest(
+    started_at_ms: u64,
+    video: Value,
+    cursor_present: bool,
+    cursor_samples: usize,
+) -> Value {
+    serde_json::json!({
+        "schema_version": 1,
+        "started_at_unix_ms": started_at_ms,
+        "started_at_monotonic_ms": started_at_ms,
+        "video": video,
+        "cursor": { "present": cursor_present, "sample_count": cursor_samples }
+    })
 }
 
 /// Build the `session.json` `video` field. Three shapes:
@@ -1860,17 +1977,16 @@ mod tests {
         ));
         drop(cancelled);
         capture_dispatch_click_target(902, 901, forbidden);
-        assert_eq!(
-            pending
+        assert!(matches!(
+            *pending
                 .dispatch_click
                 .as_ref()
                 .unwrap()
                 .capture
                 .lock()
-                .unwrap()
-                .failure,
-            Some("capture_failed")
-        );
+                .unwrap(),
+            DispatchClickCapture::Failed("capture_failed")
+        ));
     }
 
     #[tokio::test]
@@ -1893,7 +2009,9 @@ mod tests {
             .await;
             let scope = pending.dispatch_click.unwrap();
             let retained = scope.capture.lock().unwrap();
-            let (png, x, y) = retained.image.as_ref().unwrap();
+            let DispatchClickCapture::Captured { png, x, y } = &*retained else {
+                panic!("expected a captured image");
+            };
             assert_eq!(
                 *png,
                 crate::image_utils::encode_rgba_to_png(&[byte; 16], 2, 2).unwrap()
@@ -1944,7 +2062,6 @@ mod tests {
 
     #[tokio::test]
     async fn supplemental_click_preserves_before_and_rejects_invalid_capture() {
-        setup_test_marker();
         for point in [
             Some((1.0, 0.5)),
             None,
@@ -2005,6 +2122,85 @@ mod tests {
             }
         }
         assert!(!point_in_image(b"invalid PNG", 0.0, 0.0));
+    }
+
+    /// Pins each dispatch-click outcome to its exact files and evidence: an
+    /// unattempted capture keeps the pre-action point and image, a failed one
+    /// never falls back to them.
+    #[tokio::test]
+    async fn dispatch_click_outcomes_write_exact_evidence() {
+        let source = crate::image_utils::encode_rgba_to_png(&[255; 16], 2, 2).unwrap();
+        type Outcome = Option<Option<(Vec<u8>, f64, f64)>>;
+        let cases: [(&str, Outcome); 5] = [
+            ("unattempted", None),
+            ("captured", Some(Some((source.clone(), 1.0, 0.5)))),
+            ("missing", Some(None)),
+            ("invalid_png", Some(Some((b"not a png".to_vec(), 0.0, 0.0)))),
+            ("out_of_bounds", Some(Some((source.clone(), 2.0, 0.0)))),
+        ];
+        for (name, outcome) in cases {
+            let root = tempfile::tempdir().unwrap();
+            let mut pending = dispatch_pending(root.path());
+            pending.click_point = Some((1.0, 1.0));
+            scope_dispatch_click_capture(Some(&pending), async {
+                if let Some(outcome) = outcome {
+                    capture_dispatch_click_target(902, 901, || outcome);
+                    capture_dispatch_click_target(902, 901, || panic!("{name}: second attempt"));
+                }
+            })
+            .await;
+            // This test only checks click evidence. Another test may already have set
+            // the process-wide capture hooks, so pass an empty after capture.
+            write_turn_with_after(pending, TurnCapture::default(), "clicked", None, false).unwrap();
+            let read = |file: &str| -> Value {
+                serde_json::from_slice(&std::fs::read(root.path().join(file)).unwrap()).unwrap()
+            };
+            let (action, evidence) = (read("action.json"), read("evidence.json"));
+            let mut files: Vec<String> = std::fs::read_dir(root.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            files.sort();
+            let observed = serde_json::json!({
+                "click_point": action.get("click_point"),
+                "click_point_image": action.get("click_point_image"),
+                "click": evidence["click"],
+                "click_source": evidence.get("click_source"),
+                "files": files,
+            });
+            let unavailable = |classification: &str| {
+                serde_json::json!({
+                    "click_point": null,
+                    "click_point_image": "click_source.png",
+                    "click": {
+                        "status": "unavailable",
+                        "classification": "capture_failed",
+                        "source_image": "click_source.png",
+                    },
+                    "click_source": {"status": "unavailable", "classification": classification},
+                    "files": ["action.json", "evidence.json"],
+                })
+            };
+            let expected = match name {
+                "unattempted" => serde_json::json!({
+                    "click_point": {"x": 1.0, "y": 1.0},
+                    "click_point_image": null,
+                    "click": {"status": "captured", "source_image": "before.png"},
+                    "click_source": null,
+                    "files": ["action.json", "click.png", "evidence.json"],
+                }),
+                "captured" => serde_json::json!({
+                    "click_point": {"x": 1.0, "y": 0.5},
+                    "click_point_image": "click_source.png",
+                    "click": {"status": "captured", "source_image": "click_source.png"},
+                    "click_source": {"status": "captured", "source_image": "click_source.png"},
+                    "files": ["action.json", "click.png", "click_source.png", "evidence.json"],
+                }),
+                "missing" => unavailable("capture_failed"),
+                _ => unavailable("invalid_capture"),
+            };
+            assert_eq!(observed, expected, "{name}");
+        }
     }
 
     #[test]
@@ -2285,15 +2481,6 @@ mod tests {
 
     struct FailingVideo;
 
-    fn setup_test_marker() {
-        set_click_marker_fn(|png, x, y| {
-            Some(
-                crate::image_utils::crosshair_png_bytes(png, x, y)
-                    .unwrap_or_else(|_| b"click".to_vec()),
-            )
-        });
-    }
-
     impl VideoBackend for FailingVideo {
         fn stop(self: Box<Self>) -> anyhow::Result<VideoMetadata> {
             anyhow::bail!("recorder did not finalize")
@@ -2302,38 +2489,32 @@ mod tests {
 
     #[test]
     fn turn_capture_brackets_action_and_preserves_post_action_aliases() {
+        fn frame(byte: u8) -> Vec<u8> {
+            crate::image_utils::encode_rgba_to_png(&[byte; 100 * 10 * 4], 100, 10).unwrap()
+        }
         static SCREENSHOTS: AtomicUsize = AtomicUsize::new(0);
         static STATES: AtomicUsize = AtomicUsize::new(0);
         set_screenshot_fn(|window_id, pid| {
             if (window_id, pid) == (Some(2), Some(1)) {
                 let phase = SCREENSHOTS.fetch_add(1, Ordering::SeqCst);
-                return Some(if phase == 0 {
-                    b"before".to_vec()
-                } else {
-                    b"after".to_vec()
-                });
+                return Some(frame(u8::from(phase != 0)));
             }
             // Other recording tests share this process-global hook and may run
             // concurrently. Give them stable bytes without advancing this
             // test's before/after phase counter.
-            Some(b"after".to_vec())
+            Some(frame(1))
         });
         set_ax_snapshot_fn(|_, _| {
             let phase = STATES.fetch_add(1, Ordering::SeqCst);
             Some(format!(r#"{{"phase":{phase}}}"#).into_bytes())
         });
-        setup_test_marker();
         set_element_bounds_fn(|pid, args, capture_point| {
-            let cache = crate::snapshot_store::current_runtime_store::<
-                crate::snapshot_test_support::Payload,
-            >()?;
-            let target = cache.resolve(pid as i32, args).ok()?;
-            let (index, window, _) = target.into_parts(None);
-            let window = window?;
-            Some((
-                window,
-                capture_point.then_some((window as f64 + index? as f64, pid as f64)),
-            ))
+            recorded_element::<crate::snapshot_test_support::Payload>(
+                pid as i32,
+                args,
+                capture_point,
+                |window, index, _| Some((window as f64 + index as f64, pid as f64)),
+            )
         });
         let cache = crate::snapshot_test_support::cache();
 
@@ -2356,7 +2537,7 @@ mod tests {
             )
             .expect("recording should reserve a turn");
         let turn = output_dir.join("turn-00001");
-        assert_eq!(std::fs::read(turn.join("before.png")).unwrap(), b"before");
+        assert_eq!(std::fs::read(turn.join("before.png")).unwrap(), frame(0));
         assert!(!turn.join("after.png").exists());
 
         let action_record = crate::action_record::ActionExecutionRecord::builder(
@@ -2368,7 +2549,7 @@ mod tests {
         .build()
         .expect("valid action record");
         session.finish_turn_with_action(pending, "clicked", Some(&action_record));
-        assert_eq!(std::fs::read(turn.join("after.png")).unwrap(), b"after");
+        assert_eq!(std::fs::read(turn.join("after.png")).unwrap(), frame(1));
         assert_eq!(
             std::fs::read(turn.join("screenshot.png")).unwrap(),
             std::fs::read(turn.join("after.png")).unwrap()
@@ -2377,7 +2558,10 @@ mod tests {
             std::fs::read(turn.join("app_state.json")).unwrap(),
             std::fs::read(turn.join("after_state.json")).unwrap()
         );
-        assert_eq!(std::fs::read(turn.join("click.png")).unwrap(), b"click");
+        assert_eq!(
+            std::fs::read(turn.join("click.png")).unwrap(),
+            crate::image_utils::crosshair_png_bytes(&frame(0), 3., 4.).unwrap()
+        );
         let action: Value = serde_json::from_slice(
             &std::fs::read(turn.join("action.json")).expect("read action truth"),
         )
@@ -2444,18 +2628,18 @@ mod tests {
                 RecordingCaller::default(),
             )
             .expect("resolved refusal should reserve an evidence turn");
-        // Derive the record from the real shared stale-zoom refusal so the
+        // Derive the record from the real shared missing screenshot refusal so the
         // recorder is proven to treat it as refused-before-dispatch (no
         // click marker), not as an unverifiable delivered click.
-        let zoom_refusal = cache
-            .zoom(1, Some(2), None)
-            .expect_err("no zoom context was published")
+        let screenshot_refusal = cache
+            .screenshot_context(1, Some(2), None)
+            .expect_err("no screenshot context was published")
             .structured_content
-            .expect("zoom refusal is structured");
+            .expect("screenshot refusal is structured");
         let refusal_record = crate::action_record::ActionExecutionRecord::from_legacy(
             "click",
-            &serde_json::json!({"pid": 1, "window_id": 2, "x": 3, "y": 4, "from_zoom": true}),
-            &zoom_refusal,
+            &serde_json::json!({"pid": 1, "window_id": 2, "x": 3, "y": 4}),
+            &screenshot_refusal,
         )
         .expect("click refusal normalizes to an action record");
         assert_eq!(
@@ -2676,6 +2860,208 @@ mod tests {
             serde_json::json!(50),
             "the hook receives the configured budget"
         );
+    }
+
+    #[test]
+    fn state_capture_retries_a_transient_empty_walk_and_records_it() {
+        const PID: i64 = 990_201;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counting = calls.clone();
+        // First walk: get_children timed out, nothing came back. Second: ok.
+        let flaky: AxSnapshotFn = Arc::new(move |_, _, budget| {
+            if counting.fetch_add(1, Ordering::SeqCst) == 0 {
+                assert_eq!(budget.timeout_ms, 100);
+                None
+            } else {
+                assert_eq!(budget.timeout_ms, 200, "the retry gets a longer budget");
+                Some(br#"{"timeout_ms":200}"#.to_vec())
+            }
+        });
+        let capture = capture_state_with_retry(
+            &flaky,
+            None,
+            Some(PID),
+            StateCaptureBudget { timeout_ms: 100 },
+            Duration::from_millis(1),
+        );
+        assert!(capture.bytes.is_some());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let status = state_status(&capture, true);
+        assert_eq!(status["status"], "captured");
+        assert_eq!(status["attempts"], 2);
+        assert_eq!(
+            status["retried_after"],
+            serde_json::json!(["capture_failed"])
+        );
+    }
+
+    #[test]
+    fn state_capture_gives_up_after_bounded_attempts() {
+        const PID: i64 = 990_202;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counting = calls.clone();
+        let dead: AxSnapshotFn = Arc::new(move |_, _, _| {
+            counting.fetch_add(1, Ordering::SeqCst);
+            None
+        });
+        let capture = capture_state_with_retry(
+            &dead,
+            None,
+            Some(PID),
+            StateCaptureBudget { timeout_ms: 100 },
+            Duration::from_millis(1),
+        );
+        assert!(capture.bytes.is_none());
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            STATE_CAPTURE_MAX_ATTEMPTS as usize
+        );
+        let status = state_status(&capture, true);
+        assert_eq!(status["status"], "unavailable");
+        assert_eq!(status["classification"], "capture_failed");
+        assert_eq!(status["attempts"], STATE_CAPTURE_MAX_ATTEMPTS);
+    }
+
+    #[test]
+    fn state_capture_does_not_retry_a_first_try_success() {
+        let ok: AxSnapshotFn = Arc::new(|_, _, _| Some(b"{}".to_vec()));
+        let capture = capture_state_with_retry(
+            &ok,
+            None,
+            Some(990_203),
+            StateCaptureBudget::default(),
+            Duration::from_millis(1),
+        );
+        let status = state_status(&capture, true);
+        assert!(status.get("attempts").is_none());
+    }
+
+    /// Every way a phase's capture can end publishes the same `attempts` and
+    /// `retried_after` pair: both absent without a retry, otherwise one reason
+    /// per retry in order and one more attempt than reasons.
+    #[test]
+    fn state_capture_retry_evidence_matches_the_retry_history() {
+        #[derive(Clone, Copy)]
+        enum Walk {
+            Tree,
+            Empty,
+            Hang,
+            /// Empty, and another walk for the pid starts before the retry.
+            EmptyThenBusy(i64),
+        }
+        fn run(pid: i64, walks: &'static [Walk]) -> (Value, usize) {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let counting = calls.clone();
+            let hook: AxSnapshotFn = Arc::new(move |_, _, _| {
+                match walks[counting.fetch_add(1, Ordering::SeqCst)] {
+                    Walk::Tree => Some(b"{}".to_vec()),
+                    Walk::Empty => None,
+                    Walk::Hang => {
+                        std::thread::sleep(Duration::from_millis(1_500));
+                        None
+                    }
+                    Walk::EmptyThenBusy(pid) => {
+                        // Claim the pid once this walk's slot is released.
+                        std::thread::spawn(move || loop {
+                            let mut workers = state_capture_workers();
+                            if let std::collections::hash_map::Entry::Vacant(slot) =
+                                workers.entry(pid)
+                            {
+                                slot.insert(Worker::Running);
+                                return;
+                            }
+                            drop(workers);
+                            std::thread::sleep(Duration::from_millis(1));
+                        });
+                        None
+                    }
+                }
+            });
+            let capture = capture_state_with_retry(
+                &hook,
+                None,
+                Some(pid),
+                StateCaptureBudget { timeout_ms: 100 },
+                Duration::from_millis(200),
+            );
+            (state_status(&capture, true), calls.load(Ordering::SeqCst))
+        }
+        let captured = serde_json::json!({"status": "captured"});
+        let unavailable = |classification: &str| serde_json::json!({"status": "unavailable", "classification": classification});
+        let retried = |mut status: Value, reasons: &[&str]| {
+            let object = status.as_object_mut().unwrap();
+            object.insert("attempts".into(), serde_json::json!(reasons.len() + 1));
+            object.insert("retried_after".into(), serde_json::json!(reasons));
+            status
+        };
+
+        // No walk ran: a deliberate skip, or no hook installed.
+        assert_eq!(
+            state_status(&StateCapture::skipped(STATE_SKIPPED_DISABLED), true),
+            serde_json::json!({"status": "not_applicable", "classification": STATE_SKIPPED_DISABLED})
+        );
+        assert_eq!(
+            state_status(&StateCapture::default(), true),
+            unavailable("capture_failed")
+        );
+
+        const PID: i64 = 990_301;
+        state_capture_workers().insert(PID, Worker::Running);
+        let immediate_busy = run(PID, &[]);
+        state_capture_workers().remove(&PID);
+        assert_eq!(immediate_busy, (unavailable("state_capture_busy"), 0));
+
+        for (pid, walks, expected) in [
+            (PID + 1, &[Walk::Tree][..], (captured.clone(), 1)),
+            (
+                PID + 2,
+                &[Walk::Empty, Walk::Tree],
+                (retried(captured.clone(), &["capture_failed"]), 2),
+            ),
+            (
+                PID + 3,
+                &[Walk::Empty, Walk::Empty, Walk::Tree],
+                (
+                    retried(captured.clone(), &["capture_failed", "capture_failed"]),
+                    3,
+                ),
+            ),
+            (
+                PID + 5,
+                &[Walk::Empty, Walk::Empty, Walk::Empty],
+                (
+                    retried(
+                        unavailable("capture_failed"),
+                        &["capture_failed", "capture_failed"],
+                    ),
+                    3,
+                ),
+            ),
+            (
+                PID + 6,
+                &[Walk::Hang],
+                (unavailable("state_capture_timeout"), 1),
+            ),
+            (
+                PID + 7,
+                &[Walk::Empty, Walk::Hang],
+                (
+                    retried(unavailable("state_capture_timeout"), &["capture_failed"]),
+                    2,
+                ),
+            ),
+            (
+                PID + 8,
+                &[Walk::EmptyThenBusy(PID + 8)],
+                (
+                    retried(unavailable("state_capture_busy"), &["capture_failed"]),
+                    1,
+                ),
+            ),
+        ] {
+            assert_eq!(run(pid, walks), expected, "pid {pid}");
+        }
+        state_capture_workers().remove(&(PID + 8));
     }
 
     #[test]
@@ -3110,9 +3496,11 @@ mod tests {
         let root = tempfile::tempdir().expect("temp dir");
         let output_dir = root.path().join("recording");
         let session = RecordingSession::new();
+        let earliest = now_ms();
         session
             .start(output_dir.to_str().expect("utf-8 output dir"), false, None)
             .expect("start recording");
+        let latest = now_ms();
 
         let read_manifest = || -> Value {
             serde_json::from_slice(
@@ -3120,18 +3508,30 @@ mod tests {
             )
             .expect("parse session manifest")
         };
-        let started_at_ms = read_manifest()["started_at_monotonic_ms"]
+        let started = read_manifest();
+        let started_at_ms = started["started_at_unix_ms"]
             .as_u64()
             .expect("start timestamp is an integer");
+        assert!(
+            (earliest..=latest).contains(&started_at_ms),
+            "started_at_unix_ms {started_at_ms} must be the Unix epoch start time, \
+             between {earliest} and {latest} ms"
+        );
+        assert_eq!(
+            started["started_at_monotonic_ms"], started_at_ms,
+            "the legacy key carries the same start time"
+        );
 
         std::thread::sleep(Duration::from_millis(100));
         session.stop(StopBy::Anyone).expect("stop recording");
 
-        assert_eq!(
-            read_manifest()["started_at_monotonic_ms"],
-            started_at_ms,
-            "finalizing the manifest must not replace the recording start time"
-        );
+        let stopped = read_manifest();
+        for key in ["started_at_unix_ms", "started_at_monotonic_ms"] {
+            assert_eq!(
+                stopped[key], started_at_ms,
+                "finalizing the manifest must not replace {key}"
+            );
+        }
     }
 
     #[test]

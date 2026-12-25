@@ -34,7 +34,7 @@ pub fn register_perception_tool(
 ) {
     let client = client.into();
     let shutdown_client = client.clone();
-    registry.retain_session_end_hook(crate::session::register_scoped_session_end_hook(
+    registry.retain_hook(crate::session::register_scoped_session_end_hook(
         move |_| shutdown_client.shutdown_now(),
     ));
     registry.register(Box::new(ParseVisualRegionsTool::new(
@@ -538,7 +538,12 @@ fn map_capture_error(cause: CaptureLookupError) -> VisualParseError {
         CaptureLookupError::Expired => VisualParseErrorCode::CaptureExpired,
         CaptureLookupError::GenerationMismatch => VisualParseErrorCode::CaptureGenerationMismatch,
     };
-    error(code, cause.to_string(), false, None)
+    error(
+        code,
+        cause.to_string(),
+        false,
+        cause.session_hint().map(str::to_owned),
+    )
 }
 
 fn invalid_worker_artifact(cause: impl ToString) -> VisualParseError {
@@ -673,14 +678,16 @@ mod tests {
             service,
             PerceptionClient::unavailable(),
             Arc::new(move |args| {
-                resolve_service.binding_from_args(args).map_err(|error| {
-                    crate::perception_client::error(
-                        VisualParseErrorCode::CaptureGenerationMismatch,
-                        "capture session binding is unavailable",
-                        false,
-                        Some(error.to_string()),
-                    )
-                })
+                resolve_service
+                    .session_binding(args["_session_id"].as_str())
+                    .map_err(|error| {
+                        crate::perception_client::error(
+                            VisualParseErrorCode::CaptureGenerationMismatch,
+                            "capture session binding is unavailable",
+                            false,
+                            Some(error.to_string()),
+                        )
+                    })
             }),
         );
 
@@ -726,9 +733,11 @@ mod tests {
         )
         .invoke(json!({"capture_id": capture_id.clone()}))
         .await;
+        let cross_session = cross_session.structured_content.unwrap();
+        assert_eq!(cross_session["code"], "capture_generation_mismatch");
         assert_eq!(
-            cross_session.structured_content.unwrap()["code"],
-            "capture_generation_mismatch"
+            cross_session["detail"],
+            crate::capture_runtime::CAPTURE_SESSION_HINT
         );
 
         let malformed = ParseVisualRegionsTool::new(

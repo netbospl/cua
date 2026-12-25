@@ -10,10 +10,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from mcp import ClientSession, StdioServerParameters
-from mcp.client.stdio import stdio_client
-
-from driver_env import driver_environment
+from browser_provider import BACKENDS, browser_decision_request
 from core import (
     Candidate,
     VisualDelivery,
@@ -23,12 +20,16 @@ from core import (
     parse_visual_regions,
     validate_choice,
 )
+from driver_env import DRIVER_ARGS, driver_environment
 from guarded_completion import (
     GuardedCompletionPlan,
     plan_guarded_completion,
     resolve_guarded_completion,
 )
 from jev_adapter import choose_live_for_task, choose_mock_for_task
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+from s1_service import choose_s1_service, s1_service_url
 from tasks import (
     FixtureFormTask,
     Task,
@@ -86,32 +87,39 @@ class Driver:
 
     async def call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         result = await self.session.call_tool(name, {**arguments, "session": self.label})
-        if result.isError:
-            structured = getattr(result, "structuredContent", None)
-            structured = structured if isinstance(structured, dict) else {}
-            code = structured.get("code")
-            refusal = structured.get("refusal")
-            if not code and isinstance(refusal, dict):
+        structured = getattr(result, "structuredContent", None)
+        data = structured if isinstance(structured, dict) else {}
+        # All refusal envelopes must preserve the same recovery metadata.
+        failed = bool(result.isError) or data.get("effect") == "refused"
+        if failed or data.get("status") == "refused" or data.get("refusal"):
+            error = data.get("error")
+            code = error.get("code") if isinstance(error, dict) else None
+            if not isinstance(code, str) or not code:
+                code = data.get("code")
+            refusal = data.get("refusal")
+            if (not isinstance(code, str) or not code) and isinstance(refusal, dict):
                 code = refusal.get("code")
-            escalation = structured.get("escalation")
-            recommended = escalation.get("recommended") if isinstance(escalation, dict) else None
+            escalation = data.get("escalation")
+            # A present canonical target wins, including malformed values: do
+            # not turn an invalid/session target into a legacy foreground hint.
+            recommended = (
+                escalation.get("target", escalation.get("recommended"))
+                if isinstance(escalation, dict)
+                else None
+            )
+            message = (
+                f"{name} failed: {getattr(result, 'content', None)}"
+                if failed
+                else f"{name} refused: {data.get('refusal', data)}"
+            )
             raise DriverToolError(
-                f"{name} failed: {getattr(result, 'content', None)}",
+                message,
                 code if isinstance(code, str) and code else None,
                 recommended if isinstance(recommended, str) and recommended else None,
             )
-        data = result.structuredContent
-        if not isinstance(data, dict):
+        if not isinstance(structured, dict):
             raise RuntimeError(f"{name} returned no structured result")
-        if data.get("status") == "refused" or data.get("refusal"):
-            refusal = data.get("refusal")
-            code = refusal.get("code") if isinstance(refusal, dict) else None
-            # DriverToolError is a RuntimeError, so existing handlers still match.
-            raise DriverToolError(
-                f"{name} refused: {data.get('refusal', data)}",
-                code if isinstance(code, str) and code else None,
-            )
-        return data
+        return structured
 
 
 def supports_capture_bound_click(tools: list[Any]) -> bool:
@@ -130,7 +138,8 @@ def background_refusal_code(candidate: Candidate, error: BaseException) -> str |
     """Return Driver's code when it refused a background visual click.
 
     Only a structured refusal counts: a ``background_*`` error code or an explicit
-    ``escalation.recommended == "foreground"``. Anything else stays a failure.
+    foreground target (``escalation.target`` or legacy ``recommended``).
+    Anything else stays a failure.
     """
     if candidate.tool != "click" or candidate.arguments.get("delivery_mode") != "background":
         return None
@@ -224,9 +233,7 @@ async def optional_visual_observation(
     available_tools: set[str],
     capture_bound_click: bool,
 ) -> VisualObservation | None:
-    visual, _ = await observe_visual(
-        driver, pid, window_id, available_tools, capture_bound_click
-    )
+    visual, _ = await observe_visual(driver, pid, window_id, available_tools, capture_bound_click)
     return visual
 
 
@@ -367,6 +374,51 @@ def decision_timing_fields(
     }
 
 
+FIXTURE_CONTROLS = (Path(__file__).resolve().parents[1] / "fixture_controls.js").read_text()
+
+
+async def observe_fixture(driver: Driver, target_id: str, tab_id: str, url: str) -> dict[str, Any]:
+    """Read only the loopback fixture, invalidating handles from the previous step."""
+    target = {"target_id": target_id, "tab_id": tab_id}
+
+    async def cdp(method: str, **params: Any) -> dict[str, Any]:
+        reply = await driver.call("browser_cdp", {**target, "method": method, "params": params})
+        return reply["result"]
+
+    await cdp("Runtime.releaseObjectGroup", objectGroup="jev-fixture")
+    result = await cdp(
+        "Runtime.evaluate",
+        expression=f"location.href === {json.dumps(url)} && (\n{FIXTURE_CONTROLS}\n)",
+        objectGroup="jev-fixture",
+    )
+    object_id = result["result"].get("objectId")
+    if not object_id:
+        raise RuntimeError("the tab is no longer on the requested fixture")
+    props = await cdp("Runtime.getProperties", objectId=object_id, ownProperties=True)
+    values = {item["name"]: item.get("value", {}) for item in props["result"]}
+    controls = []
+    for key, value in values.items():
+        if value.get("subtype") != "node" or not value.get("objectId"):
+            continue
+        if key == "field":
+            controls.append(
+                {
+                    "role": "textbox",
+                    "name": "verification value",
+                    "objectId": value["objectId"],
+                    "value": values["value"].get("value"),
+                }
+            )
+        elif key.startswith("submit"):
+            controls.append({"role": "button", "name": "Submit", "objectId": value["objectId"]})
+    return {
+        **target,
+        "controls": controls,
+        "page": {"title": values.get("title", {}).get("value"), "url": url},
+        "outline": values.get("text", {}).get("value", ""),
+    }
+
+
 async def run(args: argparse.Namespace) -> str:
     token = args.token or f"jev-{uuid.uuid4().hex[:10]}"
     task: Task = FixtureFormTask(token, args.fixture_url, args.max_steps)
@@ -382,7 +434,9 @@ async def run(args: argparse.Namespace) -> str:
     task.reset()
 
     params = StdioServerParameters(
-        command=os.getenv("CUA_DRIVER_BIN", "cua-driver"), args=["mcp"], env=driver_environment()
+        command=os.getenv("CUA_DRIVER_BIN", "cua-driver"),
+        args=DRIVER_ARGS,
+        env=driver_environment(),
     )
     async with stdio_client(params) as (read, write):
         async with ClientSession(read, write) as session:
@@ -403,8 +457,13 @@ async def run(args: argparse.Namespace) -> str:
             target_id = bound["target_id"]
             tab_id = select_tab_id(bound["tabs"])
             await driver.call(
-                "browser_navigate",
-                {"target_id": target_id, "tab_id": tab_id, "url": args.fixture_url},
+                "browser_cdp",
+                {
+                    "target_id": target_id,
+                    "tab_id": tab_id,
+                    "method": "Page.navigate",
+                    "params": {"url": args.fixture_url},
+                },
             )
 
             for step in range(1, task.max_steps + 1):
@@ -415,14 +474,7 @@ async def run(args: argparse.Namespace) -> str:
 
                 started = time.perf_counter()
                 phase_started = time.perf_counter()
-                snapshot = await driver.call(
-                    "get_browser_state",
-                    {
-                        "target_id": target_id,
-                        "tab_id": tab_id,
-                        "snapshot_format": "semantic_v2",
-                    },
-                )
+                snapshot = await observe_fixture(driver, target_id, tab_id, args.fixture_url)
                 semantic_observe_ms = round((time.perf_counter() - phase_started) * 1000, 2)
                 candidate_phase: dict[str, float] = {}
                 candidates, sources, visual_record = await task_candidates_for_step(
@@ -440,7 +492,12 @@ async def run(args: argparse.Namespace) -> str:
                 if not candidates:
                     write_event(
                         log_path,
-                        {"event": "outcome", "outcome": "abstained", "step": step, "visual": visual_record},
+                        {
+                            "event": "outcome",
+                            "outcome": "abstained",
+                            "step": step,
+                            "visual": visual_record,
+                        },
                     )
                     return "abstained"
 
@@ -468,12 +525,19 @@ async def run(args: argparse.Namespace) -> str:
                     confidence = None
                     probabilities = None
                     decision_route = "guarded-completion"
+                    backend = None
                 else:
+                    backend = BACKENDS[args.provider]
                     provider_started = time.perf_counter()
                     try:
                         if args.provider == "mock":
                             choice, confidence, probabilities = choose_mock_for_task(
                                 task, sources, candidates, history
+                            )
+                        elif args.provider == "s1":
+                            choice, confidence, probabilities = await asyncio.to_thread(
+                                choose_s1_service,
+                                browser_decision_request(task, sources, candidates, history),
                             )
                         else:
                             choice, confidence, probabilities = await asyncio.to_thread(
@@ -483,18 +547,18 @@ async def run(args: argparse.Namespace) -> str:
                             (time.perf_counter() - provider_started) * 1000, 2
                         )
                         if choice is None:
-                            if guarded_record:
-                                write_event(
-                                    log_path,
-                                    {
-                                        "event": "outcome",
-                                        "outcome": "abstained",
-                                        "step": step,
-                                        "decision_route": "provider",
-                                        **guarded_record,
-                                        "visual": visual_record,
-                                    },
-                                )
+                            write_event(
+                                log_path,
+                                {
+                                    "event": "outcome",
+                                    "outcome": "abstained",
+                                    "step": step,
+                                    "decision_route": "provider",
+                                    "backend": backend,
+                                    **guarded_record,
+                                    "visual": visual_record,
+                                },
+                            )
                             return "abstained"
                         candidate = validate_choice(
                             choice,
@@ -503,8 +567,8 @@ async def run(args: argparse.Namespace) -> str:
                         )
                         decision_route = "provider"
                     except Exception as error:
-                        if not guarded_record:
-                            raise
+                        # No action was dispatched; fail closed with a logged
+                        # outcome that names only the error class.
                         write_event(
                             log_path,
                             {
@@ -514,6 +578,7 @@ async def run(args: argparse.Namespace) -> str:
                                 "phase": "provider",
                                 "error": type(error).__name__,
                                 "decision_route": "provider",
+                                "backend": backend,
                                 **guarded_record,
                                 "visual": visual_record,
                             },
@@ -552,6 +617,7 @@ async def run(args: argparse.Namespace) -> str:
                         "dry_run": args.dry_run,
                         "tool": None,
                         "decision_route": decision_route,
+                        "backend": backend,
                         **guarded_record,
                         "visual": visual_record,
                     }
@@ -567,6 +633,7 @@ async def run(args: argparse.Namespace) -> str:
                             "outcome": "abstained",
                             "step": step,
                             "decision_route": decision_route,
+                            "backend": backend,
                             **guarded_record,
                             "confidence": confidence,
                             "probabilities": probabilities,
@@ -579,7 +646,7 @@ async def run(args: argparse.Namespace) -> str:
                     action_started = time.perf_counter()
                     try:
                         assert candidate.tool is not None
-                        await driver.call(candidate.tool, candidate.arguments)
+                        await driver.call(candidate.tool, candidate.wire_arguments())
                     except Exception as error:
                         refusal = background_refusal_code(candidate, error)
                         if refusal is not None:
@@ -594,8 +661,11 @@ async def run(args: argparse.Namespace) -> str:
                                 "probabilities": probabilities,
                                 **timing,
                                 "decision_route": decision_route,
+                                "backend": backend,
                                 **guarded_record,
-                                "action_ms": round((time.perf_counter() - action_started) * 1000, 2),
+                                "action_ms": round(
+                                    (time.perf_counter() - action_started) * 1000, 2
+                                ),
                                 "total_step_ms": round((time.perf_counter() - started) * 1000, 2),
                                 "dry_run": args.dry_run,
                                 "tool": candidate.tool,
@@ -619,6 +689,7 @@ async def run(args: argparse.Namespace) -> str:
                                 "step": step,
                                 "phase": "action",
                                 "decision_route": decision_route,
+                                "backend": backend,
                                 **guarded_record,
                                 "error": type(error).__name__,
                                 "tool": candidate.tool,
@@ -643,6 +714,7 @@ async def run(args: argparse.Namespace) -> str:
                     "tool": candidate.tool,
                     "delivery_mode": candidate.arguments.get("delivery_mode"),
                     "decision_route": decision_route,
+                    "backend": backend,
                     **guarded_record,
                     "visual": visual_record,
                 }
@@ -654,9 +726,7 @@ async def run(args: argparse.Namespace) -> str:
                     for _ in range(20):
                         outcome = task.classify(task.read_oracle(), steps=step)
                         if outcome in {"verified", "refuted"}:
-                            write_event(
-                                log_path, {"event": "outcome", "outcome": outcome}
-                            )
+                            write_event(log_path, {"event": "outcome", "outcome": outcome})
                             return outcome
                         await asyncio.sleep(0.1)
 
@@ -667,7 +737,12 @@ async def run(args: argparse.Namespace) -> str:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--provider", choices=("mock", "live"), default="mock")
+    parser.add_argument(
+        "--provider",
+        choices=tuple(BACKENDS),
+        default="mock",
+        help="live is TypeSafe Jev; s1 needs CUA_S1_DECISION_URL",
+    )
     parser.add_argument(
         "--fixture-url", type=validate_fixture_url, default="http://127.0.0.1:8765/"
     )
@@ -679,7 +754,7 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help=(
             "after a provider-selected fixture mutation, skip one later provider "
-            "decision only when a fresh semantic snapshot uniquely re-proves the "
+            "decision only when fresh fixture controls uniquely confirm the "
             "session-bound completion target"
         ),
     )
@@ -698,6 +773,8 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    if args.provider == "s1":
+        s1_service_url()  # fail before touching the browser when the service is not configured
     outcome = asyncio.run(run(args))
     raise SystemExit(0 if outcome == "verified" or args.dry_run else 1)
 

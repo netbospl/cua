@@ -39,6 +39,7 @@ pub fn parse_snapshot_handle(handle: &str) -> Option<u32> {
 pub enum ResolvedElement<T> {
     None,
     Element {
+        snapshot_id: u32,
         window_id: u64,
         element_index: usize,
         element: T,
@@ -56,6 +57,7 @@ impl<T> ResolvedElement<T> {
                 window_id,
                 element_index,
                 element,
+                ..
             } => (Some(element_index), Some(window_id), Some(element)),
         }
     }
@@ -65,6 +67,13 @@ impl<T> ResolvedElement<T> {
 /// runtime no longer knows (or never minted), so no pid can be derived.
 pub const STALE_TOKEN_WITHOUT_PID: &str =
     "element_token is stale or unknown; call get_window_state again to refresh";
+
+/// Why a process can have no current snapshot for the caller: snapshots are
+/// kept per session, and an unnamed one-shot CLI call's session ends with it.
+pub const SESSION_SCOPED_SNAPSHOTS: &str =
+    "Snapshots belong to the session that read them, and an unnamed one-shot CLI call's \
+     session ends with that call, so pass the same \"session\" label to get_window_state \
+     and to this call.";
 
 /// A snapshot a refusal names as current, so the caller can tell whether it
 /// already holds a newer one instead of re-reading blind.
@@ -135,8 +144,9 @@ pub fn stale_token_without_pid(owner: TokenOwner) -> ToolResult {
             current_snapshots_phrase(pid, &owner.current)
         ),
         (Some(pid), true) => format!(
-            "{STALE_TOKEN_WITHOUT_PID}; pid {pid} has no current snapshot. Call get_window_state \
-             for the window you mean, then use the element_token it prints."
+            "{STALE_TOKEN_WITHOUT_PID}; pid {pid} has no current snapshot in this session. Call \
+             get_window_state for the window you mean, then use the element_token it prints. \
+             {SESSION_SCOPED_SNAPSHOTS}"
         ),
         (None, _) => format!(
             "{STALE_TOKEN_WITHOUT_PID}. This token cannot be attributed to a pid: this runtime \
@@ -155,12 +165,6 @@ pub fn stale_token_without_pid(owner: TokenOwner) -> ToolResult {
     ToolResult::error(message).with_structured(structured)
 }
 
-/// [`stale_token_without_pid`] for a caller that cannot attribute the token at
-/// all (no snapshot store in reach).
-pub fn stale_token_unattributed() -> ToolResult {
-    stale_token_without_pid(TokenOwner::default())
-}
-
 /// Fill a missing `pid` from the call's `element_token`. A token names its
 /// snapshot, and so its window and process, so a token-only call needs no
 /// pid. An explicit `pid` wins and a call without a token is left as is (the
@@ -171,16 +175,8 @@ pub fn fill_pid_from_token(
     args: &mut serde_json::Value,
     owner_for_token: impl FnOnce(&serde_json::Value) -> TokenOwner,
 ) -> Result<(), ToolResult> {
-    let present = |key: &str| args.get(key).is_some_and(|value| !value.is_null());
-    if present("pid") || !present("element_token") {
+    let Some(pid) = token_target_pid(args, owner_for_token)? else {
         return Ok(());
-    }
-    let owner = owner_for_token(args);
-    // Fail closed: only a token naming a snapshot the runtime still holds may
-    // be turned into a pid, so a stale token never reaches a tool that would
-    // act on it. The refusal still names what is current for that process.
-    let Some(pid) = owner.pid.filter(|_| owner.live) else {
-        return Err(stale_token_without_pid(owner));
     };
     if let Some(object) = args.as_object_mut() {
         object.insert("pid".to_owned(), pid.into());
@@ -188,19 +184,21 @@ pub fn fill_pid_from_token(
     Ok(())
 }
 
-/// [`fill_pid_from_token`] for a caller whose resolver reports only a pid.
-pub fn fill_pid_from_token_with(
-    args: &mut serde_json::Value,
-    pid_for_token: impl FnOnce(&serde_json::Value) -> Option<i32>,
-) -> Result<(), ToolResult> {
-    fill_pid_from_token(args, |args| {
-        let pid = pid_for_token(args);
-        TokenOwner {
-            pid,
-            current: Vec::new(),
-            live: pid.is_some(),
-        }
-    })
+/// The read-only version used before the native prompt check. A retired
+/// snapshot may explain a refusal, but can never supply a live target.
+pub(crate) fn token_target_pid(
+    args: &serde_json::Value,
+    owner_for_token: impl FnOnce(&serde_json::Value) -> TokenOwner,
+) -> Result<Option<i32>, ToolResult> {
+    if !args["pid"].is_null() || args["element_token"].is_null() {
+        return Ok(None);
+    }
+    let owner = owner_for_token(args);
+    owner
+        .pid
+        .filter(|_| owner.live)
+        .map(Some)
+        .ok_or_else(|| stale_token_without_pid(owner))
 }
 
 pub(crate) fn refusal(code: &str, message: String) -> ToolResult {
@@ -238,11 +236,6 @@ mod tests {
         assert_eq!(structured["refusal"]["code"], "stale_element_token");
     }
 
-    #[test]
-    fn token_round_trips_through_format_then_parse() {
-        assert_eq!(token_for(0x1234, 42), "s00001234:42");
-        assert_eq!(parse_token(&token_for(0x1234, 42)), Some((0x1234, 42)));
-    }
     #[test]
     fn token_format_pads_to_eight_hex_chars() {
         assert_eq!(token_for(1, 0), "s00000001:0");

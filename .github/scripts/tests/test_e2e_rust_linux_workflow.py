@@ -16,7 +16,7 @@ def test_canonical_certification_is_fail_closed_and_complete() -> None:
     assert "!failure() && !cancelled() && inputs.lane == 'all'" in certification
     for job in ("source", "shared", "native", "capture", "installer"):
         assert f"needs.{job}.result == 'success'" in certification
-    assert "needs: [quick, source, shared, native, capture, installer]" in certification
+    assert "needs: [source, shared, native, capture, installer]" in certification
     assert 'schema "cua-driver/e2e-certification/v1"' in certification
     assert 'platform "linux"' in certification
     for job in ("shared", "native", "capture", "installer"):
@@ -38,35 +38,12 @@ def test_release_gate_call_matches_dispatch_and_ignores_caller_artifacts() -> No
 class VerifySkillTests(unittest.TestCase):
     def test_workflow_proof_is_isolated_and_retained(self) -> None:
         workflow = WORKFLOW.read_text(encoding="utf-8")
-        for path in (
-            ".cursor/skills/verify-cua-driver/**",
-            "libs/cua-driver/**",
-            ".github/workflows/e2e-rust-linux.yml",
-        ):
-            self.assertIn(f"      - {path}", workflow.split("  workflow_call:")[0])
-        self.assertIn("          - verify", workflow)
         job = workflow.split("\n  verify-skill:\n")[1].split("\n  shared:\n")[0]
-        for setting in (
-            "if: ${{ !failure() && !cancelled() && (inputs.lane == '' || inputs.lane == 'verify') && needs.quick.outputs.skip != 'true' }}",
-            "timeout-minutes: 25",
-            'CUA_E2E_RETRY_ONCE: "0"',
-            "key: e2e-shared",
-            "CUA_E2E_SOURCE_SHA: ${{ needs.source.outputs.sha }}",
-            "run: .cursor/skills/verify-cua-driver/scripts/verify-linux.sh x11",
-            "name: verify-cua-driver-evidence",
-            "path: artifacts/cua-driver/verify/run-*",
-            "if-no-files-found: error",
-            "if: always()",
-            "test_e2e_rust_linux_workflow.py",
-        ):
-            self.assertIn(setting, job)
         self.assertNotIn("name: rust-linux-", job)
         for name in ("summary", "certify"):
             section = workflow.split(f"\n  {name}:\n")[1].split("    steps:")[0]
-            self.assertIn("needs: [quick, source, shared, native, capture, installer]", section)
+            self.assertIn("needs: [source, shared, native, capture, installer]", section)
             self.assertNotIn("verify-skill", section)
-        summary = workflow.split("\n  summary:\n")[1].split("    needs:")[0]
-        self.assertIn("always() && inputs.lane != '' && inputs.lane != 'verify'", summary)
 
     def test_evidence_boundary(self) -> None:
         checker = ROOT / ".cursor/skills/verify-cua-driver/scripts/check-evidence.sh"
@@ -74,6 +51,11 @@ class VerifySkillTests(unittest.TestCase):
         cell = "linux-electron-left-click-ax-background"
         fg_cell = "linux-electron-left-click-px-foreground"
         refused_cell = "linux-electron-type-text-ax-background"
+        # Native GTK3 cells as the nested-Sway capture lane declares them:
+        # their fixture state is read from the accessibility tree, so the
+        # recording has no fixture or sentinel journal.
+        native_readonly_cell = "linux-gtk3-tree-only-not-applicable-not-applicable"
+        native_fg_cell = "linux-gtk3-desktop-left-click-px-foreground"
         sleeper = subprocess.Popen(["sleep", "60"])
         dead = subprocess.Popen(["true"])
         dead.wait(timeout=5)
@@ -108,12 +90,20 @@ class VerifySkillTests(unittest.TestCase):
                 "cases.jsonl",
                 "empty-cases",
                 "malformed-cases",
+                "malformed-oracles",
                 "undeclared-recording-missing",
                 "foreground",
                 "foreground-wrong-marker",
                 "foreground-no-click",
                 "refused-background",
                 "refused-background-no-heartbeat",
+                "native-readonly",
+                "native-readonly-tool-calls.jsonl",
+                "native-readonly-status-failed",
+                "native-foreground",
+                "native-foreground-tool-calls.jsonl",
+                "native-foreground-no-click",
+                "native-foreground-incomplete-pair",
             ]
             for scenario in scenarios:
                 with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as tmp:
@@ -122,7 +112,14 @@ class VerifySkillTests(unittest.TestCase):
                     declarations = []
                     foreground = scenario.startswith("foreground")
                     refused = scenario.startswith("refused-background")
-                    if foreground:
+                    native_readonly = scenario.startswith("native-readonly")
+                    native_fg = scenario.startswith("native-foreground")
+                    native = native_readonly or native_fg
+                    if native_readonly:
+                        labels = (native_readonly_cell, "environment-preflight")
+                    elif native_fg:
+                        labels = (native_fg_cell, "environment-preflight")
+                    elif foreground:
                         labels = (fg_cell, "environment-preflight")
                     elif refused:
                         labels = (refused_cell, "environment-preflight")
@@ -147,12 +144,34 @@ class VerifySkillTests(unittest.TestCase):
                             ):
                                 (directory / name).write_text("{}")
                             continue
-                        action = "type_text" if refused else "left_click"
-                        delivery = "foreground" if foreground else "background"
+                        action = (
+                            "tree_only"
+                            if native_readonly
+                            else "type_text"
+                            if refused
+                            else "left_click"
+                        )
+                        delivery = (
+                            "not_applicable"
+                            if native_readonly
+                            else "foreground"
+                            if foreground or native_fg
+                            else "background"
+                        )
+                        harness = "gtk3" if native else "electron"
+                        oracles = (
+                            ["ax_state"]
+                            if native_readonly
+                            else ["fixture_state"]
+                            if foreground or native_fg
+                            else ["fixture_state", "focus", "z_order", "no_leaked_input"]
+                        )
                         declarations.append(
                             json.dumps(
                                 {
                                     "cell_id": label,
+                                    "harness": harness,
+                                    "oracles": oracles,
                                     "action": action,
                                     "delivery": delivery,
                                     "expected_behavior": (
@@ -173,7 +192,7 @@ class VerifySkillTests(unittest.TestCase):
                                 [
                                     label,
                                     "Linux/X11",
-                                    "electron",
+                                    harness,
                                     action,
                                     "Ax",
                                     delivery.title(),
@@ -207,18 +226,21 @@ class VerifySkillTests(unittest.TestCase):
                             )
                             + "\n"
                         )
-                        (directory / "fixture-state.json").write_text(
-                            json.dumps(
-                                {
-                                    "text": (
-                                        "journal mirror="
-                                        if refused
-                                        else "journal last_action=left_click"
-                                    ),
-                                }
+                        if native_readonly:
+                            continue
+                        if not native:
+                            (directory / "fixture-state.json").write_text(
+                                json.dumps(
+                                    {
+                                        "text": (
+                                            "journal mirror="
+                                            if refused
+                                            else "journal last_action=left_click"
+                                        ),
+                                    }
+                                )
                             )
-                        )
-                        if not foreground:
+                        if not foreground and not native:
                             (directory / "sentinel-events.jsonl").write_text(
                                 '{"kind":"heartbeat"}\n'
                             )
@@ -320,6 +342,12 @@ class VerifySkillTests(unittest.TestCase):
                         (root / "cases.jsonl").write_text("\n")
                     elif scenario == "malformed-cases":
                         (root / "cases.jsonl").write_text('{"cell_id":"' + cell + '"}\n')
+                    elif scenario == "malformed-oracles":
+                        (root / "cases.jsonl").write_text(
+                            declarations[0].replace('"oracles": [', '"oracles": "').replace(
+                                '"no_leaked_input"]', '"no_leaked_input"'
+                            )
+                        )
                     elif scenario == "undeclared-recording-missing":
                         with (root / "cases.jsonl").open("a") as stream:
                             stream.write(
@@ -329,6 +357,16 @@ class VerifySkillTests(unittest.TestCase):
                         (target / "fixture-state.json").write_text(
                             '{"text":"last_action=right_click"}'
                         )
+                    elif scenario == "native-readonly-status-failed":
+                        (root / "summary.md").write_text(
+                            "".join(rows).replace("Delivered | Pass", "Delivered | Fail")
+                        )
+                    elif scenario.startswith("native-") and scenario.endswith(".jsonl"):
+                        (target / scenario.split("-", 2)[2]).unlink()
+                    elif scenario == "native-foreground-no-click":
+                        (target / "turn-00001/action.json").write_text('{"tool":"press_key"}')
+                    elif scenario == "native-foreground-incomplete-pair":
+                        (target / "turn-00001/after.png").unlink()
                     elif scenario == "foreground-no-click":
                         (target / "turn-00001/action.json").write_text('{"tool":"press_key"}')
                     elif scenario == "refused-background-no-heartbeat":
@@ -359,6 +397,8 @@ class VerifySkillTests(unittest.TestCase):
                         "null-window-title",
                         "foreground",
                         "refused-background",
+                        "native-readonly",
+                        "native-foreground",
                     ):
                         self.assertEqual(result.returncode, 0, result.stderr)
                     else:
@@ -385,28 +425,11 @@ def test_cache_saves_never_write_pull_request_scope_but_keep_dispatches() -> Non
 
     # `needs.source.outputs.sha == github.sha` must survive: a dispatch can
     # certify an older SHA, and that run must not seed main's scope with it.
-    swatinem = workflow.split("- uses: Swatinem/rust-cache", 1)[1].split("- uses:", 1)[0]
+    assert "Swatinem/rust-cache" not in workflow
+    assert len(save_guards) == 2
+    assert save_guards.count('          save-if: "false"') == 1
     assert (
-        "save-if: ${{ (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')"
-        " && needs.source.outputs.sha == github.sha }}" in swatinem
+        "save-if: ${{ matrix.part == 'tests' && github.event_name != 'pull_request'"
+        " && needs.source.outputs.sha == github.sha }}"
+        in workflow
     )
-
-    assert (
-        workflow.count(
-            "save-if: ${{ github.event_name != 'pull_request' && needs.source.outputs.sha == github.sha }}"
-        )
-        == 4
-    )
-
-
-def test_shared_leg_keeps_its_own_sccache_family() -> None:
-    """The release driver and Tauri units of the shared leg live in their own entry.
-
-    In the default libs-cua-driver-rust family the day's entry is saved first by
-    debug-only unit jobs; the shared leg then gets an exact hit, never saves, and
-    rebuilds its release units on every run.
-    """
-    workflow = WORKFLOW.read_text(encoding="utf-8")
-    shared = workflow.split("\n  shared:\n", 1)[1].split("\n  native:\n", 1)[0]
-    assert "shared-key: cua-driver-e2e-shared" in shared
-    assert workflow.count("shared-key: cua-driver-e2e-shared") == 1

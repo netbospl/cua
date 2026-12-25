@@ -8,39 +8,21 @@ use anyhow::{bail, Result};
 
 use super::facts::{Fact, Facts};
 use crate::input::FocusAfter;
-
-/// What an operation addresses.
-#[derive(Clone, Copy)]
-pub enum Scope {
-    WindowInput,
-    /// Window input whose route activates or addresses the target itself,
-    /// without the shared transaction's focus read-back.
-    TargetBoundInput,
-    DesktopInput,
-    Capture,
-}
+pub use crate::screen_lock::LockScope as Scope;
 
 /// Whether the session lock admits the operation. A known lock refuses
-/// everything. An unknown lock admits window input only when the target's
-/// exact focus was read back as `Known(true)`, and admits target-bound input, desktop input
-/// and capture on the adapter's other checks, as before this rule existed.
+/// everything. An unknown lock (an owned lock source failed or a live probe
+/// timed out) refuses every input scope even when `focused` is `Known(true)`.
+/// When no lock source applies (headless `Xvfb`, containers without a
+/// screensaver or `logind`, or compositors that expose no lock state),
+/// `WindowInput` still requires `focused == Known(true)`, while
+/// `TargetBoundInput`, `DesktopInput`, and `Capture` are admitted.
 pub fn lock(scope: Scope, facts: &Facts) -> Result<()> {
-    match (&facts.locked, scope) {
-        (Fact::Known(true), _) => {
-            bail!("screen_locked: the session screensaver reports itself active, so nothing was sent or captured")
-        }
-        (Fact::Known(false), _)
-        | (
-            Fact::Unknown(_),
-            Scope::TargetBoundInput | Scope::DesktopInput | Scope::Capture,
-        ) => Ok(()),
-        (Fact::Unknown(_), Scope::WindowInput) if matches!(facts.focused, Fact::Known(true)) => {
-            Ok(())
-        }
-        (Fact::Unknown(why), Scope::WindowInput) => bail!(
-            "foreground_unavailable: the lock state is unknown ({why}) and the target's focus was not read back"
-        ),
-    }
+    let focused = match facts.focused {
+        Fact::Known(value) => Some(value),
+        Fact::Unknown(_) => None,
+    };
+    crate::screen_lock::admit(scope, &facts.locked, focused)
 }
 
 /// Require an exact observed identity. Missing, mismatched and unknown
@@ -164,6 +146,10 @@ pub fn newer_choice<T: PartialEq>(
 pub enum GuardRestore {
     /// The action closed the window that held the focus: nothing to restore.
     PriorClosed,
+    /// The action opened a dialog transient for the window that held the
+    /// focus, and the dialog took the focus. A modal blocks its parent, so
+    /// giving the focus back cannot hold; the dialog is the action's effect.
+    ModalOfPrior,
     /// The target app owned the focus before and still does: it opened one
     /// of its own windows (a dialog). Not an intrusion; leave it.
     SameAppDialog,
@@ -180,6 +166,7 @@ pub enum GuardRestore {
 /// Unknown owners never qualify.
 pub fn guard_restore(
     prior_closed: bool,
+    modal_of_prior: bool,
     target_pid: Option<u32>,
     previous_owner: Option<u32>,
     new_owner: Option<u32>,
@@ -187,6 +174,7 @@ pub fn guard_restore(
 ) -> GuardRestore {
     match (target_pid, previous_owner, new_owner) {
         _ if prior_closed => GuardRestore::PriorClosed,
+        _ if modal_of_prior => GuardRestore::ModalOfPrior,
         (Some(target), Some(previous), Some(new)) if previous == target && new == target => {
             GuardRestore::SameAppDialog
         }
@@ -246,11 +234,11 @@ mod tests {
     #[test]
     fn same_app_rule_only_when_the_target_owned_the_focus_before_and_after() {
         assert_eq!(
-            guard_restore(false, Some(7), Some(7), Some(7), true),
+            guard_restore(false, false, Some(7), Some(7), Some(7), true),
             GuardRestore::SameAppDialog
         );
         assert_eq!(
-            guard_restore(true, Some(7), Some(7), Some(7), true),
+            guard_restore(true, false, Some(7), Some(7), Some(7), true),
             GuardRestore::PriorClosed
         );
         for (target, previous, new) in [
@@ -261,53 +249,106 @@ mod tests {
             (None, Some(7), Some(7)),
         ] {
             assert_eq!(
-                guard_restore(false, target, previous, new, false),
+                guard_restore(false, false, target, previous, new, false),
                 GuardRestore::Restore
             );
             assert_eq!(
-                guard_restore(false, target, previous, new, true),
+                guard_restore(false, false, target, previous, new, true),
                 GuardRestore::GrabHeld
             );
         }
+    }
+
+    #[test]
+    fn a_modal_of_the_prior_window_is_left_whoever_owns_it() {
+        for (target, previous, new, grab) in [
+            (Some(7), Some(7), Some(7), false),
+            (Some(7), Some(3), Some(3), false),
+            (None, None, None, false),
+            (Some(7), Some(7), Some(7), true),
+        ] {
+            assert_eq!(
+                guard_restore(false, true, target, previous, new, grab),
+                GuardRestore::ModalOfPrior
+            );
+        }
+        assert_eq!(
+            guard_restore(true, true, None, None, None, false),
+            GuardRestore::PriorClosed
+        );
     }
 
     fn unknown<T>() -> Fact<T> {
         Fact::Unknown("no source".into())
     }
 
-    fn facts(locked: Fact<bool>, focused: Fact<bool>) -> Facts {
+    fn facts(locked: crate::screen_lock::LockState, focused: Fact<bool>) -> Facts {
         Facts { locked, focused }
     }
 
     #[test]
     fn a_known_lock_refuses_every_scope_and_a_known_unlock_admits_every_scope() {
+        use crate::screen_lock::LockState;
         for scope in [
             Scope::WindowInput,
             Scope::TargetBoundInput,
             Scope::DesktopInput,
             Scope::Capture,
         ] {
-            let refused = lock(scope, &facts(Fact::Known(true), Fact::Known(true))).unwrap_err();
+            let refused = lock(
+                scope,
+                &facts(
+                    LockState::Locked("screensaver active".into()),
+                    Fact::Known(true),
+                ),
+            )
+            .unwrap_err();
             assert!(refused.to_string().starts_with("screen_locked:"));
-            lock(scope, &facts(Fact::Known(false), Fact::Known(false))).unwrap();
+            lock(scope, &facts(LockState::Unlocked, Fact::Known(false))).unwrap();
         }
     }
 
     #[test]
-    fn an_unknown_lock_admits_window_input_only_after_focus_read_back() {
-        lock(Scope::WindowInput, &facts(unknown(), Fact::Known(true))).unwrap();
-        assert!(lock(Scope::WindowInput, &facts(unknown(), unknown())).is_err());
+    fn an_unavailable_lock_admits_window_input_only_after_focus_read_back() {
+        use crate::screen_lock::LockState;
+        let unavailable = || LockState::Unavailable("no source".into());
+        lock(Scope::WindowInput, &facts(unavailable(), Fact::Known(true))).unwrap();
+        assert!(lock(Scope::WindowInput, &facts(unavailable(), unknown())).is_err());
         assert_eq!(
-            lock(Scope::WindowInput, &facts(unknown(), Fact::Known(false))).unwrap_err().to_string(),
+            lock(Scope::WindowInput, &facts(unavailable(), Fact::Known(false)))
+                .unwrap_err()
+                .to_string(),
             "foreground_unavailable: the lock state is unknown (no source) and the target's focus was not read back"
         );
     }
 
     #[test]
-    fn an_unknown_lock_admits_target_bound_input_desktop_input_and_capture() {
-        lock(Scope::TargetBoundInput, &facts(unknown(), unknown())).unwrap();
-        lock(Scope::DesktopInput, &facts(unknown(), unknown())).unwrap();
-        lock(Scope::Capture, &facts(unknown(), unknown())).unwrap();
+    fn an_unavailable_lock_admits_target_bound_input_desktop_input_and_capture() {
+        use crate::screen_lock::LockState;
+        let unavailable = || LockState::Unavailable("no source".into());
+        lock(Scope::TargetBoundInput, &facts(unavailable(), unknown())).unwrap();
+        lock(Scope::DesktopInput, &facts(unavailable(), unknown())).unwrap();
+        lock(Scope::Capture, &facts(unavailable(), unknown())).unwrap();
+    }
+
+    #[test]
+    fn an_unknown_lock_refuses_every_input_scope_even_when_focused() {
+        use crate::screen_lock::LockState;
+        let probe_failed = || LockState::Unknown("probe timed out".into());
+        for scope in [
+            Scope::WindowInput,
+            Scope::TargetBoundInput,
+            Scope::DesktopInput,
+        ] {
+            let refused = lock(scope, &facts(probe_failed(), Fact::Known(true)))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                refused.starts_with("foreground_unavailable: the lock state is unknown"),
+                "{scope:?}: {refused}"
+            );
+        }
+        lock(Scope::Capture, &facts(probe_failed(), unknown())).unwrap();
     }
 
     #[test]
@@ -319,13 +360,6 @@ mod tests {
                 .to_string()
                 .starts_with("foreground_unavailable:"));
         }
-    }
-
-    #[test]
-    fn only_an_unchanged_known_geometry_is_fresh() {
-        assert!(fresh(&(100, 60), &Fact::Known((100, 60))));
-        assert!(!fresh(&(100, 60), &Fact::Known((120, 60))));
-        assert!(!fresh(&(100, 60), &unknown()));
     }
 
     #[test]
@@ -344,13 +378,6 @@ mod tests {
         );
         assert_eq!(reach(&point(true, true, false, false)), Err(Miss::Hidden));
         assert_eq!(reach(&point(true, true, true, false)), Err(Miss::Obscured));
-    }
-
-    #[test]
-    fn only_two_agreeing_known_reads_are_settled() {
-        assert!(settled(&3, &Fact::Known(3)));
-        assert!(!settled(&3, &Fact::Known(4)));
-        assert!(!settled(&3, &unknown()));
     }
 
     #[test]

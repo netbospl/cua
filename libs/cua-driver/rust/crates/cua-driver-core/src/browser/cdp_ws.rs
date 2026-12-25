@@ -15,23 +15,32 @@
 //! Only loopback `ws://` URLs are accepted: the endpoint is a local
 //! browser the platform adapter proved we own, never a remote service.
 
+use super::state::BrowserState;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
 use serde_json::Value;
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, Mutex};
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{protocol::WebSocketConfig, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(20);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+// Chromium sends each CDP response as one frame. Allow that frame to use the
+// existing 64 MiB message budget instead of tungstenite's smaller 16 MiB default.
+const MAX_CDP_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
+/// Upper bound for a first existing-profile dial, whose handshake the browser
+/// holds until its remote-debugging prompt is answered. Longer than the
+/// person-consent bound of `browser_prepare`, which cancels the dial first.
+const CONSENT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(150);
 
 /// Connection-scoped command policy. Grant-owned personal-profile sockets
 /// always use the reviewed set below; callers cannot opt out or relax it.
@@ -41,46 +50,83 @@ pub enum CdpMethodPolicy {
     ExistingProfile,
 }
 
-const EXISTING_PROFILE_METHODS: &[&str] = &[
+// This is the entire caller-directed surface. No browser/target management,
+// network interception, storage, debugging, file input, or download commands.
+// Only the driver can send the setup and target-management commands below.
+const TAB_METHODS: &[&str] = &[
+    "Accessibility.getAXNodeAndAncestors",
+    "Accessibility.getChildAXNodes",
     "Accessibility.getFullAXTree",
-    "Browser.getWindowBounds",
-    "Browser.getWindowForTarget",
-    "Browser.setDownloadBehavior",
+    "Accessibility.getPartialAXTree",
+    "Accessibility.getRootAXNode",
+    "Accessibility.queryAXTree",
     "DOM.describeNode",
+    "DOM.disable",
+    "DOM.discardSearchResults",
+    "DOM.enable",
     "DOM.focus",
+    "DOM.getAttributes",
     "DOM.getBoxModel",
+    "DOM.getContentQuads",
     "DOM.getDocument",
+    "DOM.getFrameOwner",
+    "DOM.getNodeForLocation",
+    "DOM.getOuterHTML",
+    "DOM.getSearchResults",
+    "DOM.performSearch",
+    "DOM.pushNodesByBackendIdsToFrontend",
+    "DOM.querySelector",
+    "DOM.querySelectorAll",
+    "DOM.requestChildNodes",
+    "DOM.requestNode",
     "DOM.resolveNode",
     "DOM.scrollIntoViewIfNeeded",
-    "DOM.setFileInputFiles",
-    "DOMSnapshot.captureSnapshot",
-    "Emulation.setFocusEmulationEnabled",
+    "Emulation.resetPageScaleFactor",
+    "Emulation.setEmulatedMedia",
+    "Emulation.setPageScaleFactor",
     "Input.dispatchKeyEvent",
     "Input.dispatchMouseEvent",
+    "Input.dispatchTouchEvent",
+    "Input.imeSetComposition",
     "Input.insertText",
     "Page.bringToFront",
     "Page.captureScreenshot",
-    "Page.enable",
     "Page.getFrameTree",
     "Page.getLayoutMetrics",
+    "Page.getNavigationHistory",
     "Page.handleJavaScriptDialog",
     "Page.navigate",
+    "Page.navigateToHistoryEntry",
+    "Page.reload",
     "Runtime.callFunctionOn",
     "Runtime.evaluate",
-    "Target.activateTarget",
+    "Runtime.getProperties",
+    "Runtime.releaseObject",
+    "Runtime.releaseObjectGroup",
+];
+
+const EXISTING_PROFILE_INTERNAL_METHODS: &[&str] = &[
+    "Browser.getWindowBounds",
+    "Browser.getWindowForTarget",
+    "Page.enable",
+    "Page.setLifecycleEventsEnabled",
     "Target.attachToTarget",
-    "Target.detachFromTarget",
     "Target.getTargetInfo",
     "Target.getTargets",
     "Target.setAutoAttach",
 ];
 
 impl CdpMethodPolicy {
+    pub(crate) fn allows_tab_command(method: &str) -> bool {
+        TAB_METHODS.binary_search(&method).is_ok()
+    }
+
     fn allows(self, method: &str) -> bool {
-        match self {
-            Self::Unrestricted => true,
-            Self::ExistingProfile => EXISTING_PROFILE_METHODS.binary_search(&method).is_ok(),
-        }
+        self == Self::Unrestricted
+            || Self::allows_tab_command(method)
+            || EXISTING_PROFILE_INTERNAL_METHODS
+                .binary_search(&method)
+                .is_ok()
     }
 }
 
@@ -128,20 +174,97 @@ pub struct CdpDialogState {
     pub detached: bool,
 }
 
+/// A protocol interruption is distinct from an exception thrown by page code.
+#[derive(Debug, thiserror::Error)]
+#[error("CDP {method} failed (-32000): {message}")]
+pub(super) struct ContextGone {
+    method: String,
+    message: String,
+}
+
 /// What the reader routed back for one in-flight call.
 enum CallOutcome {
     Result(Value),
     Error { code: Option<i64>, message: String },
+    Undecodable(String),
+}
+
+/// Full-depth `DOM.getDocument` replies nest two JSON levels per DOM level,
+/// so ordinary pages (ChatGPT renders about 70 levels deep) exceed serde_json's
+/// default 128-level recursion limit. Chromium itself refuses to serialize
+/// replies past its CBOR stack limit of 300 levels, so this bound accepts every
+/// reply it sends while still capping parser recursion and stack use.
+const MAX_FRAME_NESTING: usize = 512;
+
+fn decode_frame(text: &str) -> Result<Value, String> {
+    let nesting = json_nesting(text.as_bytes());
+    if nesting > MAX_FRAME_NESTING {
+        return Err(format!(
+            "it nests {nesting} levels deep, above the {MAX_FRAME_NESTING}-level limit"
+        ));
+    }
+    let mut de = serde_json::Deserializer::from_str(text);
+    de.disable_recursion_limit();
+    let value = Value::deserialize(&mut de).map_err(|e| e.to_string())?;
+    de.end().map_err(|e| e.to_string())?;
+    Ok(value)
+}
+
+fn json_nesting(bytes: &[u8]) -> usize {
+    let (mut depth, mut max, mut in_string, mut escaped) = (0usize, 0usize, false, false);
+    for &byte in bytes {
+        if in_string {
+            match byte {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth += 1;
+                max = max.max(depth);
+            }
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    max
+}
+
+/// Chromium writes `id` first in every reply, which identifies the caller of a
+/// reply whose body cannot be decoded.
+fn leading_reply_id(text: &str) -> Option<u64> {
+    let rest = text.trim_start().strip_prefix('{')?.trim_start();
+    let rest = rest.strip_prefix("\"id\"")?.trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    rest[..digits].parse().ok()
 }
 
 /// State shared between the caller side and the reader task.
 struct Demux {
     pending: StdMutex<HashMap<u64, oneshot::Sender<CallOutcome>>>,
     subscribers: StdMutex<Vec<mpsc::UnboundedSender<CdpEvent>>>,
-    session_targets: StdMutex<HashMap<String, String>>,
-    dialogs: StdMutex<HashMap<String, CdpDialogState>>,
-    next_dialog_generation: AtomicU64,
+    state: BrowserState,
+    // Opaque, session-scoped tab capability -> flattened CDP session.
+    // DOM node ids and remote object handles are local to that attachment.
+    tab_sessions: StdMutex<HashMap<String, String>>,
     closed: AtomicBool,
+}
+
+// An outer deadline (for example, waiting for a renderer to become ready)
+// can drop a call before its own timeout. Remove its reply sender even if
+// that renderer never responds.
+struct PendingCall<'a>(&'a Demux, u64);
+
+impl Drop for PendingCall<'_> {
+    fn drop(&mut self) {
+        self.0.pending.lock().unwrap().remove(&self.1);
+    }
 }
 
 impl Demux {
@@ -151,8 +274,8 @@ impl Demux {
         // error, which `call` reports as a closed socket.
         self.pending.lock().unwrap().clear();
         self.subscribers.lock().unwrap().clear();
-        self.session_targets.lock().unwrap().clear();
-        self.dialogs.lock().unwrap().clear();
+        self.state.close();
+        self.tab_sessions.lock().unwrap().clear();
     }
 }
 
@@ -169,9 +292,18 @@ async fn read_loop(mut read: SplitStream<WsStream>, demux: Arc<Demux>) {
             Message::Close(_) => break,
             _ => continue,
         };
-        let v: Value = match serde_json::from_str(&text) {
+        let v: Value = match decode_frame(&text) {
             Ok(v) => v,
-            Err(_) => continue,
+            Err(reason) => {
+                // Fail the caller now; a dropped reply would leave it waiting
+                // out the full CALL_TIMEOUT.
+                if let Some(tx) =
+                    leading_reply_id(&text).and_then(|id| demux.pending.lock().unwrap().remove(&id))
+                {
+                    let _ = tx.send(CallOutcome::Undecodable(reason));
+                }
+                continue;
+            }
         };
         if let Some(id) = v.get("id").and_then(Value::as_u64) {
             let Some(tx) = demux.pending.lock().unwrap().remove(&id) else {
@@ -198,55 +330,16 @@ async fn read_loop(mut read: SplitStream<WsStream>, demux: Arc<Demux>) {
                     .map(str::to_owned),
                 params: v.get("params").cloned().unwrap_or(Value::Null),
             };
-            if let Some(session_id) = event.session_id.as_deref() {
-                let target_id = demux
-                    .session_targets
-                    .lock()
-                    .unwrap()
-                    .get(session_id)
-                    .cloned();
-                match event.method.as_str() {
-                    "Page.javascriptDialogOpening" => {
-                        let kind = match event.params.get("type").and_then(Value::as_str) {
-                            Some("alert") => "alert",
-                            Some("confirm") => "confirm",
-                            Some("prompt") => "prompt",
-                            Some("beforeunload") => "beforeunload",
-                            _ => "other",
-                        };
-                        let generation =
-                            demux.next_dialog_generation.fetch_add(1, Ordering::Relaxed);
-                        if let Some(target_id) = target_id {
-                            demux.dialogs.lock().unwrap().insert(
-                                target_id,
-                                CdpDialogState {
-                                    generation,
-                                    kind: kind.to_owned(),
-                                    session_id: session_id.to_owned(),
-                                    detached: false,
-                                },
-                            );
-                        }
-                    }
-                    "Page.javascriptDialogClosed" => {
-                        if let Some(target_id) = target_id {
-                            demux.dialogs.lock().unwrap().remove(&target_id);
-                        }
-                    }
-                    _ => {}
-                }
-            } else if event.method == "Target.detachedFromTarget" {
-                // A detached session reports nothing more and cannot resolve
-                // its dialog, but the page stays blocked. Keep the record,
-                // marked unresolvable, so callers fail fast; the next attach
-                // subscribes a new session whose close event clears it.
-                if let Some(session_id) = event.params.get("sessionId").and_then(Value::as_str) {
-                    demux.session_targets.lock().unwrap().remove(session_id);
-                    for dialog in demux.dialogs.lock().unwrap().values_mut() {
-                        if dialog.session_id == session_id {
-                            dialog.detached = true;
-                        }
-                    }
+            // Apply events in wire order before delivering any subsequent
+            // reply. State does not depend on a lagging subscriber task.
+            demux.state.event(&event);
+            if event.method == "Target.detachedFromTarget" && event.session_id.is_none() {
+                if let Some(session_id) = event.params["sessionId"].as_str() {
+                    demux
+                        .tab_sessions
+                        .lock()
+                        .unwrap()
+                        .retain(|_, id| id != session_id);
                 }
             }
             demux
@@ -270,25 +363,44 @@ pub struct CdpConnection {
 
 impl Drop for CdpConnection {
     fn drop(&mut self) {
-        self.reader.abort();
-        self.demux.close();
+        self.close();
     }
+}
+
+/// Whether the browser answered the WebSocket upgrade with HTTP 403, Chromium's reply to a connection its approval prompt denied.
+pub(crate) fn handshake_refused(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<tokio_tungstenite::tungstenite::Error>(),
+            Some(tokio_tungstenite::tungstenite::Error::Http(response)) if response.status() == 403
+        )
+    })
 }
 
 impl CdpConnection {
     pub async fn connect(ws_url: &str) -> anyhow::Result<Self> {
+        Self::connect_within(ws_url, CONNECT_TIMEOUT).await
+    }
+
+    async fn connect_within(ws_url: &str, timeout: Duration) -> anyhow::Result<Self> {
         validate_loopback_ws_url(ws_url).map_err(|e| anyhow::anyhow!(e))?;
-        let (ws, _resp) =
-            tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async(ws_url))
-                .await
-                .map_err(|_| anyhow::anyhow!("CDP connect to {ws_url} timed out"))??;
+        let config = WebSocketConfig {
+            max_frame_size: Some(MAX_CDP_MESSAGE_SIZE),
+            max_message_size: Some(MAX_CDP_MESSAGE_SIZE),
+            ..Default::default()
+        };
+        let (ws, _resp) = tokio::time::timeout(
+            timeout,
+            tokio_tungstenite::connect_async_with_config(ws_url, Some(config), false),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("CDP connect to {ws_url} timed out"))??;
         let (write, read) = ws.split();
         let demux = Arc::new(Demux {
             pending: StdMutex::new(HashMap::new()),
             subscribers: StdMutex::new(Vec::new()),
-            session_targets: StdMutex::new(HashMap::new()),
-            dialogs: StdMutex::new(HashMap::new()),
-            next_dialog_generation: AtomicU64::new(1),
+            state: BrowserState::default(),
+            tab_sessions: StdMutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
         });
         let reader = tokio::spawn(read_loop(read, demux.clone()));
@@ -321,6 +433,12 @@ impl CdpConnection {
         self.demux.closed.load(Ordering::SeqCst)
     }
 
+    /// Abort the reader task and fail any pending callers immediately.
+    pub(crate) fn close(&self) {
+        self.reader.abort();
+        self.demux.close();
+    }
+
     /// Subscribe to unsolicited CDP events. Delivery is in socket
     /// arrival order, and any event the endpoint emitted before a
     /// command's reply is already queued here by the time [`Self::call`]
@@ -332,40 +450,41 @@ impl CdpConnection {
         rx
     }
 
-    /// Associate the one Page-enabled dialog session with its exact target.
-    /// Later calls may use fresh attachment sessions, but dialog events keep
-    /// arriving on this bounded, persistent event session.
+    pub(super) fn tab_session(&self, tab_id: &str) -> Option<String> {
+        self.demux.tab_sessions.lock().unwrap().get(tab_id).cloned()
+    }
+
+    pub(super) fn remember_tab_session(&self, tab_id: &str, session_id: &str) {
+        self.demux
+            .tab_sessions
+            .lock()
+            .unwrap()
+            .insert(tab_id.into(), session_id.into());
+    }
+
+    pub(super) fn browser_state(&self) -> &BrowserState {
+        &self.demux.state
+    }
+
+    /// Associate the one Page-enabled event session with its exact target.
     pub fn register_dialog_session(&self, session_id: &str, target_id: &str) {
-        let mut sessions = self.demux.session_targets.lock().unwrap();
-        sessions.retain(|_, mapped_target| mapped_target != target_id);
-        sessions.insert(session_id.to_owned(), target_id.to_owned());
+        self.browser_state().register(session_id, target_id);
     }
 
     pub fn unregister_dialog_session(&self, session_id: &str, target_id: &str) {
-        let mut sessions = self.demux.session_targets.lock().unwrap();
-        if sessions.get(session_id).map(String::as_str) == Some(target_id) {
-            sessions.remove(session_id);
-        }
+        self.browser_state().unregister(session_id, Some(target_id));
     }
 
     pub fn has_dialog_session(&self, target_id: &str) -> bool {
-        self.demux
-            .session_targets
-            .lock()
-            .unwrap()
-            .values()
-            .any(|mapped_target| mapped_target == target_id)
+        self.browser_state().has_page(target_id)
     }
 
     pub fn dialog_state(&self, target_id: &str) -> Option<CdpDialogState> {
-        self.demux.dialogs.lock().unwrap().get(target_id).cloned()
+        self.browser_state().dialog(target_id)
     }
 
     pub fn clear_dialog_state(&self, target_id: &str, generation: u64) {
-        let mut dialogs = self.demux.dialogs.lock().unwrap();
-        if dialogs.get(target_id).map(|state| state.generation) == Some(generation) {
-            dialogs.remove(target_id);
-        }
+        self.browser_state().clear_dialog(target_id, generation);
     }
 
     /// Issue one CDP command and await its `id`-matched reply.
@@ -391,6 +510,35 @@ impl CdpConnection {
         params: Value,
         timeout: Duration,
     ) -> anyhow::Result<Value> {
+        let (_pending, reply) = self.send_command(session_id, method, params).await?;
+        Self::reply(reply, method, timeout).await
+    }
+
+    /// Finish writing before racing the response against a dialog. Even a
+    /// dialog opened by mousePressed must not suppress its matching release.
+    pub(super) async fn call_until_dialog(
+        &self,
+        target: &str,
+        session: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<anyhow::Result<Value>, CdpDialogState> {
+        let (_pending, reply) = match self.send_command(Some(session), method, params).await {
+            Ok(sent) => sent,
+            Err(error) => return Ok(Err(error)),
+        };
+        tokio::select! {
+            replied = Self::reply(reply, method, CALL_TIMEOUT) => Ok(replied),
+            opened = self.browser_state().dialog_opened(target) => Err(opened),
+        }
+    }
+
+    async fn send_command(
+        &self,
+        session_id: Option<&str>,
+        method: &str,
+        params: Value,
+    ) -> anyhow::Result<(PendingCall<'_>, oneshot::Receiver<CallOutcome>)> {
         let policy = self.method_policy();
         if !policy.allows(method) {
             anyhow::bail!(
@@ -403,11 +551,9 @@ impl CdpConnection {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.demux.pending.lock().unwrap().insert(id, tx);
-        // Close can race the initial check. If the reader cleared the
-        // pending map just before this insertion, remove the orphaned
-        // sender now instead of waiting for the call timeout.
+        let pending = PendingCall(&self.demux, id);
+        // Close can race the initial check and clear the map before insertion.
         if self.is_closed() {
-            self.demux.pending.lock().unwrap().remove(&id);
             anyhow::bail!("CDP socket closed before {method}");
         }
 
@@ -420,17 +566,35 @@ impl CdpConnection {
             writer.send(Message::Text(msg.to_string())).await
         };
         if let Err(e) = sent {
-            self.demux.pending.lock().unwrap().remove(&id);
             anyhow::bail!("CDP send failed during {method}: {e}");
         }
 
+        Ok((pending, rx))
+    }
+
+    async fn reply(
+        rx: oneshot::Receiver<CallOutcome>,
+        method: &str,
+        timeout: Duration,
+    ) -> anyhow::Result<Value> {
         match tokio::time::timeout(timeout, rx).await {
-            Err(_) => {
-                self.demux.pending.lock().unwrap().remove(&id);
-                anyhow::bail!("CDP {method} timed out after {timeout:?}")
-            }
+            Err(_) => anyhow::bail!("CDP {method} timed out after {timeout:?}"),
             Ok(Err(_)) => anyhow::bail!("CDP socket closed during {method}"),
             Ok(Ok(CallOutcome::Result(v))) => Ok(v),
+            Ok(Ok(CallOutcome::Error {
+                code: Some(-32000),
+                message,
+            })) if matches!(
+                message.trim_end_matches('.'),
+                "Execution context was destroyed" | "Inspected target navigated or closed"
+            ) =>
+            {
+                Err(ContextGone {
+                    method: method.to_owned(),
+                    message,
+                }
+                .into())
+            }
             Ok(Ok(CallOutcome::Error {
                 code: Some(code),
                 message,
@@ -439,41 +603,29 @@ impl CdpConnection {
                 code: None,
                 message,
             })) => anyhow::bail!("CDP {method} failed: {message}"),
+            Ok(Ok(CallOutcome::Undecodable(reason))) => {
+                anyhow::bail!("CDP {method} reply could not be decoded: {reason}")
+            }
         }
     }
 }
 
-/// How long a consented existing-profile socket may stay open with no session
-/// holding it. Matches the existing-profile grant idle bound.
-pub const SHARED_SOCKET_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
 /// Absolute bound measured from the browser consent that opened the socket.
 /// Matches the existing-profile grant absolute bound.
 pub const SHARED_SOCKET_ABSOLUTE_TTL: Duration = Duration::from_secs(8 * 60 * 60);
 
-/// How a grant gives up its hold on a shared existing-profile socket.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SharedSocketRelease {
-    /// Normal session end: when this was the last holder, keep the
-    /// already-consented socket open (parked) for the idle bound so the next
-    /// approved session does not trigger another browser consent prompt.
-    Park,
-    /// Security-relevant end (identity change, remote debugging being turned
-    /// back off, expiry): close the socket once no other session holds it.
-    Close,
-}
-
-/// Grant-owned state of one browser-level existing-profile socket. Chrome
-/// asks the person to approve every new browser-level WebSocket, but not
-/// target attaches over an existing one, so every approved session for the
-/// same browser instance multiplexes over this one socket through flattened
-/// target sessions.
+/// One browser-level existing-profile socket and the grant generations that
+/// hold it. Chrome asks the person to approve every new browser-level
+/// WebSocket, but not target attaches over an existing one, so every approved
+/// session for the same browser instance multiplexes over this one socket
+/// through flattened target sessions. Whether a holder is attached or parked
+/// after its session ended is the grant's state, not the pool's.
 #[derive(Clone)]
 struct SharedSocket {
-    /// Live grant generations bound to this socket. Generations are unique
-    /// per engine, so one holder can never release another holder's claim.
+    /// Grant generations bound to this socket. Generations are unique per
+    /// engine, so one holder can never release another holder's claim.
     holders: HashSet<u64>,
     opened_at: Instant,
-    last_used_at: Instant,
 }
 
 impl SharedSocket {
@@ -481,13 +633,11 @@ impl SharedSocket {
         Self {
             holders: HashSet::from([generation]),
             opened_at: now,
-            last_used_at: now,
         }
     }
 
-    fn expired(&self, now: Instant, ttl: &SharedSocketTtl) -> bool {
-        now.duration_since(self.opened_at) > ttl.absolute
-            || (self.holders.is_empty() && now.duration_since(self.last_used_at) > ttl.idle)
+    fn expired(&self, now: Instant, absolute_ttl: Duration) -> bool {
+        now.duration_since(self.opened_at) > absolute_ttl
     }
 }
 
@@ -498,20 +648,9 @@ struct PoolEntry {
     shared: Option<SharedSocket>,
 }
 
-#[derive(Clone, Copy)]
-struct SharedSocketTtl {
-    idle: Duration,
-    absolute: Duration,
-}
-
 fn claimed_ports() -> &'static StdMutex<HashMap<u16, usize>> {
     static CLAIMED: OnceLock<StdMutex<HashMap<u16, usize>>> = OnceLock::new();
     CLAIMED.get_or_init(|| StdMutex::new(HashMap::new()))
-}
-
-fn live_pools() -> &'static StdMutex<Vec<Weak<PoolInner>>> {
-    static POOLS: OnceLock<StdMutex<Vec<Weak<PoolInner>>>> = OnceLock::new();
-    POOLS.get_or_init(|| StdMutex::new(Vec::new()))
 }
 
 fn loopback_port(url: &str) -> Option<u16> {
@@ -524,25 +663,9 @@ fn loopback_port(url: &str) -> Option<u16> {
 }
 
 /// Whether an existing-profile grant owns the DevTools listener used by this
-/// URL. The legacy page route consults this before opening its own page socket.
-pub fn endpoint_port_is_grant_owned(url: &str) -> bool {
+/// URL. Ordinary dials must not open a second socket to a claimed listener.
+pub(super) fn endpoint_port_is_grant_owned(url: &str) -> bool {
     loopback_port(url).is_some_and(|port| claimed_ports().lock().unwrap().contains_key(&port))
-}
-
-/// Close every parked (unheld) existing-profile socket in this process. Used
-/// when the person revokes all driver sessions: revocation must not leave an
-/// already-consented browser socket waiting for the next session.
-pub async fn close_parked_browser_sockets() -> usize {
-    let pools: Vec<Arc<PoolInner>> = {
-        let mut pools = live_pools().lock().unwrap();
-        pools.retain(|pool| pool.strong_count() > 0);
-        pools.iter().filter_map(Weak::upgrade).collect()
-    };
-    let mut closed = 0;
-    for pool in pools {
-        closed += pool.close_parked().await;
-    }
-    closed
 }
 
 /// Per-pool record of which endpoint URLs are grant-owned, so the global
@@ -554,29 +677,25 @@ struct Markers {
     ports: HashMap<u16, usize>,
 }
 
+/// Which holders of a shared socket still keep it in use. The grant registry
+/// answers this: a grant parked past its idle bound holds the socket only
+/// until its reaper runs, and no grant may join the socket through it.
+pub(crate) trait SharedSocketHolders: Send + Sync {
+    /// Whether any of `holders` keeps the socket usable at `now`.
+    fn keep_in_use(&self, holders: &HashSet<u64>, now: Instant) -> bool;
+}
+
 struct PoolInner {
     conns: Mutex<HashMap<String, PoolEntry>>,
     /// Serializes every browser-level dial for grant-owned sockets so two
     /// sessions can never open two sockets (and two consent prompts) at once.
     dial_gate: Mutex<()>,
     markers: StdMutex<Markers>,
-    ttl: SharedSocketTtl,
+    absolute_ttl: Duration,
+    holders: Option<Arc<dyn SharedSocketHolders>>,
 }
 
 impl PoolInner {
-    async fn close_parked(&self) -> usize {
-        let mut conns = self.conns.lock().await;
-        let parked: Vec<String> = conns
-            .iter()
-            .filter(|(_, entry)| entry.shared.as_ref().is_some_and(|s| s.holders.is_empty()))
-            .map(|(url, _)| url.clone())
-            .collect();
-        for url in &parked {
-            self.remove_entry(&mut conns, url);
-        }
-        parked.len()
-    }
-
     fn mark_shared(&self, url: &str) {
         let Some(port) = loopback_port(url) else {
             return;
@@ -624,7 +743,8 @@ impl PoolInner {
     }
 
     /// Return the live shared socket for `url`, dropping it first when it is
-    /// closed or past its bounds.
+    /// closed, past its absolute bound, or held only by grants parked past
+    /// their idle bound. Runs under the entry lock, right before a holder joins.
     fn live_shared<'a>(
         &self,
         conns: &'a mut HashMap<String, PoolEntry>,
@@ -632,10 +752,14 @@ impl PoolInner {
         now: Instant,
     ) -> Option<&'a mut PoolEntry> {
         let stale = conns.get(url).is_some_and(|entry| {
-            entry
-                .shared
-                .as_ref()
-                .is_some_and(|shared| entry.conn.is_closed() || shared.expired(now, &self.ttl))
+            entry.shared.as_ref().is_some_and(|shared| {
+                entry.conn.is_closed()
+                    || shared.expired(now, self.absolute_ttl)
+                    || self
+                        .holders
+                        .as_ref()
+                        .is_some_and(|holders| !holders.keep_in_use(&shared.holders, now))
+            })
         });
         if stale {
             self.remove_entry(conns, url);
@@ -655,26 +779,46 @@ impl Drop for PoolInner {
 
 /// One pooled browser-level connection per endpoint URL. Existing-profile
 /// entries are shared by every grant for that browser instance: each grant
-/// generation is a refcounted holder, and the socket outlives individual
-/// sessions only within the bounded parking window.
+/// generation is a refcounted holder. A grant parked after its session ended
+/// stays a holder, so the socket outlives sessions only while the grant
+/// registry keeps one parked.
 pub struct CdpPool {
     inner: Arc<PoolInner>,
 }
 
 impl CdpPool {
-    pub fn new() -> Self {
-        Self::with_shared_socket_ttls(SHARED_SOCKET_IDLE_TTL, SHARED_SOCKET_ABSOLUTE_TTL)
+    /// Share the pool for internal asynchronous cleanup without creating new state.
+    pub(super) fn shared_handle(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
     }
 
-    pub(crate) fn with_shared_socket_ttls(idle: Duration, absolute: Duration) -> Self {
-        let inner = Arc::new(PoolInner {
-            conns: Mutex::new(HashMap::new()),
-            dial_gate: Mutex::new(()),
-            markers: StdMutex::new(Markers::default()),
-            ttl: SharedSocketTtl { idle, absolute },
-        });
-        live_pools().lock().unwrap().push(Arc::downgrade(&inner));
-        Self { inner }
+    pub fn new() -> Self {
+        Self::build(SHARED_SOCKET_ABSOLUTE_TTL, None)
+    }
+
+    /// A pool whose shared sockets are reused only while `holders` says a
+    /// holder keeps them in use.
+    pub(crate) fn with_shared_socket_holders(holders: Arc<dyn SharedSocketHolders>) -> Self {
+        Self::build(SHARED_SOCKET_ABSOLUTE_TTL, Some(holders))
+    }
+
+    #[cfg(test)]
+    fn with_shared_socket_absolute_ttl(absolute_ttl: Duration) -> Self {
+        Self::build(absolute_ttl, None)
+    }
+
+    fn build(absolute_ttl: Duration, holders: Option<Arc<dyn SharedSocketHolders>>) -> Self {
+        Self {
+            inner: Arc::new(PoolInner {
+                conns: Mutex::new(HashMap::new()),
+                dial_gate: Mutex::new(()),
+                markers: StdMutex::new(Markers::default()),
+                absolute_ttl,
+                holders,
+            }),
+        }
     }
 
     /// Get the pooled connection for `ws_url`, dialing if needed.
@@ -719,15 +863,14 @@ impl CdpPool {
             .ok_or_else(|| anyhow::anyhow!("existing-profile endpoint has no loopback port"))?;
         let _dial = self.inner.dial_gate.lock().await;
         {
-            let now = Instant::now();
             let mut conns = self.inner.conns.lock().await;
+            let now = Instant::now();
             if let Some(entry) = self.inner.live_shared(&mut conns, ws_url, now) {
                 let shared = entry
                     .shared
                     .as_mut()
                     .expect("live_shared returns shared entries");
                 shared.holders.insert(generation);
-                shared.last_used_at = now;
                 return Ok(entry.conn.clone());
             }
             match conns.get(ws_url) {
@@ -755,8 +898,11 @@ impl CdpPool {
 
         // The WebSocket handshake can wait for browser-owned consent UI.
         // Never hold the entry mutex across that wait: other sessions keep
-        // using their sockets and revocation stays responsive.
-        let conn = Arc::new(CdpConnection::connect(ws_url).await?);
+        // using their sockets and revocation stays responsive. The browser
+        // answers the handshake only once its prompt is approved, so the dial
+        // must outlive a person's answer; `browser_prepare` bounds the wait.
+        let conn =
+            Arc::new(CdpConnection::connect_within(ws_url, CONSENT_HANDSHAKE_TIMEOUT).await?);
         conn.restrict_to_existing_profile();
         let mut conns = self.inner.conns.lock().await;
         self.inner.insert_shared(
@@ -793,10 +939,9 @@ impl CdpPool {
         if entry.conn.is_closed() {
             anyhow::bail!("the grant-owned browser socket is closed");
         }
-        if now.duration_since(shared.opened_at) > self.inner.ttl.absolute {
+        if shared.expired(now, self.inner.absolute_ttl) {
             anyhow::bail!("the grant-owned browser socket reached its absolute lifetime");
         }
-        shared.last_used_at = now;
         Ok(entry.conn.clone())
     }
 
@@ -812,8 +957,8 @@ impl CdpPool {
     ) -> anyhow::Result<Arc<CdpConnection>> {
         let _dial = self.inner.dial_gate.lock().await;
         {
-            let now = Instant::now();
             let mut conns = self.inner.conns.lock().await;
+            let now = Instant::now();
             if let Some(entry) = self.inner.live_shared(&mut conns, ws_url, now) {
                 let shared = entry
                     .shared
@@ -821,7 +966,6 @@ impl CdpPool {
                     .expect("live_shared returns shared entries");
                 shared.holders.remove(&old_generation);
                 shared.holders.insert(new_generation);
-                shared.last_used_at = now;
                 return Ok(entry.conn.clone());
             }
         }
@@ -847,40 +991,64 @@ impl CdpPool {
     /// Drop a (likely dead) unrestricted connection so the next call
     /// redials. Grant-owned sockets are never evicted by the legacy route.
     pub async fn evict(&self, ws_url: &str) {
-        let mut conns = self.inner.conns.lock().await;
-        if conns
-            .get(ws_url)
-            .is_some_and(|entry| entry.shared.is_none())
-        {
-            conns.remove(ws_url);
+        let removed = {
+            let mut conns = self.inner.conns.lock().await;
+            remove_unrestricted(&mut conns, ws_url)
+        };
+        if let Some(entry) = removed {
+            entry.conn.close();
         }
     }
 
-    /// Release grant `generation`'s hold on the socket for `ws_url`. Only a
-    /// current holder can affect the socket, and the socket is never closed
-    /// while another session still holds it.
-    pub async fn release_existing(&self, ws_url: &str, generation: u64, mode: SharedSocketRelease) {
-        let now = Instant::now();
-        let mut conns = self.inner.conns.lock().await;
-        let Some(entry) = conns.get_mut(ws_url) else {
-            return;
+    /// Synchronously drop and close a cached unrestricted connection when the
+    /// pool lock is uncontended. Returns `true` when the pool was inspected, or
+    /// `false` if the lock was held and callers should schedule [`Self::evict`].
+    pub(crate) fn try_evict(&self, ws_url: &str) -> bool {
+        let removed = {
+            let Ok(mut conns) = self.inner.conns.try_lock() else {
+                return false;
+            };
+            remove_unrestricted(&mut conns, ws_url)
         };
-        let Some(shared) = entry.shared.as_mut() else {
-            return;
-        };
-        if !shared.holders.remove(&generation) || !shared.holders.is_empty() {
-            return;
+        if let Some(entry) = removed {
+            entry.conn.close();
         }
-        if mode == SharedSocketRelease::Park
-            && !entry.conn.is_closed()
-            && !shared.expired(now, &self.inner.ttl)
-        {
-            shared.last_used_at = now;
-            drop(conns);
-            self.schedule_parked_reaper(ws_url);
-        } else {
+        true
+    }
+
+    #[cfg(test)]
+    pub(super) async fn lock_for_test(&self) -> TestPoolLock<'_> {
+        TestPoolLock(self.inner.conns.lock().await)
+    }
+
+    /// Release grant `generation`'s hold on the socket for `ws_url`, closing
+    /// it when no holder remains. Only a current holder can affect the
+    /// socket, and the socket is never closed while another grant, attached or
+    /// parked, still holds it.
+    pub async fn release_existing(&self, ws_url: &str, generation: u64) {
+        let mut conns = self.inner.conns.lock().await;
+        let Some(shared) = conns
+            .get_mut(ws_url)
+            .and_then(|entry| entry.shared.as_mut())
+        else {
+            return;
+        };
+        if shared.holders.remove(&generation) && shared.holders.is_empty() {
             self.inner.remove_entry(&mut conns, ws_url);
         }
+    }
+
+    /// Whether a grant-owned socket for `ws_url` is open and within its
+    /// absolute bound.
+    pub async fn existing_socket_is_live(&self, ws_url: &str) -> bool {
+        let conns = self.inner.conns.lock().await;
+        conns.get(ws_url).is_some_and(|entry| {
+            !entry.conn.is_closed()
+                && entry
+                    .shared
+                    .as_ref()
+                    .is_some_and(|shared| !shared.expired(Instant::now(), self.inner.absolute_ttl))
+        })
     }
 
     /// Number of sessions holding the shared socket for `ws_url`, or `None`
@@ -892,48 +1060,27 @@ impl CdpPool {
             .and_then(|entry| entry.shared.as_ref())
             .map(|shared| shared.holders.len())
     }
-
-    fn schedule_parked_reaper(&self, ws_url: &str) {
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        let weak = Arc::downgrade(&self.inner);
-        let url = ws_url.to_owned();
-        let mut wait = self.inner.ttl.idle;
-        runtime.spawn(async move {
-            loop {
-                tokio::time::sleep(wait + Duration::from_millis(10)).await;
-                let Some(inner) = weak.upgrade() else {
-                    return;
-                };
-                let now = Instant::now();
-                let mut conns = inner.conns.lock().await;
-                let Some(entry) = conns.get(&url) else {
-                    return;
-                };
-                let Some(shared) = entry.shared.as_ref() else {
-                    return;
-                };
-                if !shared.holders.is_empty() {
-                    // Held again; a later release schedules a fresh reaper.
-                    return;
-                }
-                if entry.conn.is_closed() || shared.expired(now, &inner.ttl) {
-                    inner.remove_entry(&mut conns, &url);
-                    return;
-                }
-                wait = inner
-                    .ttl
-                    .idle
-                    .saturating_sub(now.duration_since(shared.last_used_at));
-            }
-        });
-    }
 }
 
 impl Default for CdpPool {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+pub(super) struct TestPoolLock<'a>(
+    #[allow(dead_code)] tokio::sync::MutexGuard<'a, HashMap<String, PoolEntry>>,
+);
+
+fn remove_unrestricted(conns: &mut HashMap<String, PoolEntry>, ws_url: &str) -> Option<PoolEntry> {
+    if conns
+        .get(ws_url)
+        .is_some_and(|entry| entry.shared.is_none())
+    {
+        conns.remove(ws_url)
+    } else {
+        None
     }
 }
 
@@ -982,6 +1129,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_a_403_answer_to_the_handshake_is_a_refusal() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn dial(answer: &'static [u8]) -> anyhow::Error {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 1024];
+                let _ = stream.read(&mut request).await;
+                let _ = stream.write_all(answer).await;
+            });
+            let url = format!("ws://127.0.0.1:{port}/devtools/browser/x");
+            match CdpConnection::connect(&url).await {
+                Ok(_) => panic!("the handshake must fail"),
+                Err(error) => error,
+            }
+        }
+
+        assert!(handshake_refused(
+            &dial(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n").await
+        ));
+        assert!(!handshake_refused(
+            &dial(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n").await
+        ));
+        assert!(!handshake_refused(&dial(b"").await));
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_renderer_call_releases_its_reply_slot() {
+        let server = MockCdpServer::start(StdArc::new(|_| MockReply::hang())).await;
+        let conn = CdpConnection::connect(&server.ws_url()).await.unwrap();
+        {
+            let mut call = Box::pin(conn.call(None, "Runtime.evaluate", json!({})));
+            assert!(futures_util::poll!(&mut call).is_pending());
+            assert_eq!(conn.demux.pending.lock().unwrap().len(), 1);
+        }
+        assert!(conn.demux.pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn call_returns_the_id_matched_result() {
         let server = MockCdpServer::start(StdArc::new(|call| {
             assert_eq!(call.method, "Echo.params");
@@ -994,6 +1182,62 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result["echoed"]["x"], 7);
+    }
+
+    fn nested_arrays(levels: usize) -> String {
+        format!("{}{}", "[".repeat(levels), "]".repeat(levels))
+    }
+
+    #[tokio::test]
+    async fn deep_replies_up_to_the_frame_bound_are_delivered() {
+        // Chromium sends up to 300 levels; one level is the reply envelope.
+        for levels in [300, MAX_FRAME_NESTING - 1] {
+            let server =
+                MockCdpServer::start(StdArc::new(move |_| MockReply::raw(nested_arrays(levels))))
+                    .await;
+            let conn = CdpConnection::connect(&server.ws_url()).await.unwrap();
+            let result = tokio::time::timeout(
+                Duration::from_secs(5),
+                conn.call(None, "DOM.getDocument", json!({ "depth": -1 })),
+            )
+            .await
+            .expect("a deep reply must not wait for CALL_TIMEOUT")
+            .unwrap();
+            assert!(result.is_array(), "{levels} levels");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_undecodable_reply_fails_its_call_and_keeps_the_socket() {
+        let server = MockCdpServer::start(StdArc::new(|call| match call.method.as_str() {
+            "DOM.getDocument" => MockReply::raw(nested_arrays(MAX_FRAME_NESTING + 10)),
+            _ => MockReply::ok(json!({ "ok": true })),
+        }))
+        .await;
+        let conn = CdpConnection::connect(&server.ws_url()).await.unwrap();
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            conn.call(None, "DOM.getDocument", json!({ "depth": -1 })),
+        )
+        .await
+        .expect("an undecodable reply must not wait for CALL_TIMEOUT")
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("reply could not be decoded"),
+            "{error}"
+        );
+        let next = conn.call(None, "Page.getLayoutMetrics", json!({})).await;
+        assert_eq!(next.unwrap()["ok"], true);
+    }
+
+    #[test]
+    fn frame_nesting_ignores_brackets_inside_strings() {
+        assert_eq!(json_nesting(br#"{"a":"[[{\"]]","b":[1,[2]]}"#), 3);
+        assert_eq!(leading_reply_id(r#" { "id" : 42, "result": [[["#), Some(42));
+        assert_eq!(
+            leading_reply_id(r#"{"method":"DOM.childNodeInserted"}"#),
+            None
+        );
     }
 
     #[tokio::test]
@@ -1013,8 +1257,7 @@ mod tests {
         assert!(pool.get_existing(&url, 2).await.is_err());
         let reused = pool.get_existing(&url, 1).await.unwrap();
         assert!(Arc::ptr_eq(&claimed, &reused));
-        pool.release_existing(&url, 1, SharedSocketRelease::Close)
-            .await;
+        pool.release_existing(&url, 1).await;
         assert!(
             pool.get(&url).await.is_ok(),
             "closing the last holder releases ownership"
@@ -1069,8 +1312,7 @@ mod tests {
         assert_eq!(pool.shared_socket_holders(&url).await, Some(2));
 
         // A security close by one session leaves the other session's socket alone.
-        pool.release_existing(&url, 10, SharedSocketRelease::Close)
-            .await;
+        pool.release_existing(&url, 10).await;
         assert!(!b.is_closed());
         let still = pool.get_existing(&url, 11).await.unwrap();
         assert!(Arc::ptr_eq(&b, &still));
@@ -1080,66 +1322,15 @@ mod tests {
         );
 
         // Releasing a generation that never held the socket is a no-op.
-        pool.release_existing(&url, 99, SharedSocketRelease::Close)
-            .await;
+        pool.release_existing(&url, 99).await;
         assert_eq!(pool.shared_socket_holders(&url).await, Some(1));
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn parked_socket_serves_the_next_session_without_a_new_dial() {
-        let (url, dials, server) = counting_browser().await;
-        let pool = CdpPool::new();
-        let first = pool.claim_existing(&url, 1).await.unwrap();
-        pool.release_existing(&url, 1, SharedSocketRelease::Park)
-            .await;
-        assert_eq!(pool.shared_socket_holders(&url).await, Some(0), "parked");
-        assert!(
-            endpoint_port_is_grant_owned(&url),
-            "a parked personal-profile socket stays off the legacy route"
-        );
-        assert!(pool.get(&url).await.is_err());
-
-        let next = pool.claim_existing(&url, 2).await.unwrap();
-        assert!(Arc::ptr_eq(&first, &next));
-        assert_eq!(dials.load(Ordering::SeqCst), 1);
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn parked_socket_closes_after_the_idle_bound() {
-        let (url, dials, server) = counting_browser().await;
-        let pool = CdpPool::with_shared_socket_ttls(
-            std::time::Duration::from_millis(50),
-            std::time::Duration::from_secs(3600),
-        );
-        pool.claim_existing(&url, 1).await.unwrap();
-        pool.release_existing(&url, 1, SharedSocketRelease::Park)
-            .await;
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        assert_eq!(
-            pool.shared_socket_holders(&url).await,
-            None,
-            "the reaper closes an idle parked socket"
-        );
-        assert!(!endpoint_port_is_grant_owned(&url));
-
-        pool.claim_existing(&url, 2).await.unwrap();
-        assert_eq!(
-            dials.load(Ordering::SeqCst),
-            2,
-            "a later session dials again"
-        );
         server.abort();
     }
 
     #[tokio::test]
     async fn socket_past_its_absolute_bound_is_not_joined() {
         let (url, dials, server) = counting_browser().await;
-        let pool = CdpPool::with_shared_socket_ttls(
-            std::time::Duration::from_secs(3600),
-            std::time::Duration::from_millis(50),
-        );
+        let pool = CdpPool::with_shared_socket_absolute_ttl(std::time::Duration::from_millis(50));
         let old = pool.claim_existing(&url, 1).await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert!(pool.get_existing(&url, 1).await.is_err());
@@ -1150,12 +1341,42 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn security_close_of_the_last_holder_does_not_park() {
+    async fn a_socket_no_holder_keeps_in_use_is_not_joined() {
+        struct Retired(u64);
+        impl SharedSocketHolders for Retired {
+            fn keep_in_use(&self, holders: &HashSet<u64>, _now: Instant) -> bool {
+                holders.iter().any(|generation| *generation != self.0)
+            }
+        }
+        let (url, dials, server) = counting_browser().await;
+        let pool = CdpPool::with_shared_socket_holders(Arc::new(Retired(1)));
+        let retired = pool.claim_existing(&url, 1).await.unwrap();
+        let fresh = pool.claim_existing(&url, 2).await.unwrap();
+        assert!(!Arc::ptr_eq(&retired, &fresh));
+        assert_eq!(dials.load(Ordering::SeqCst), 2);
+        let joined = pool.claim_existing(&url, 3).await.unwrap();
+        assert!(Arc::ptr_eq(&fresh, &joined), "a holder in use is joined");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_socket_past_its_absolute_bound_is_not_live() {
+        let (url, _dials, server) = counting_browser().await;
+        let pool = CdpPool::with_shared_socket_absolute_ttl(std::time::Duration::from_millis(50));
+        assert!(!pool.existing_socket_is_live(&url).await, "no socket yet");
+        pool.claim_existing(&url, 1).await.unwrap();
+        assert!(pool.existing_socket_is_live(&url).await);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!pool.existing_socket_is_live(&url).await);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn releasing_the_last_holder_closes_the_socket() {
         let (url, _dials, server) = counting_browser().await;
         let pool = CdpPool::new();
         pool.claim_existing(&url, 1).await.unwrap();
-        pool.release_existing(&url, 1, SharedSocketRelease::Close)
-            .await;
+        pool.release_existing(&url, 1).await;
         assert_eq!(pool.shared_socket_holders(&url).await, None);
         assert!(!endpoint_port_is_grant_owned(&url));
         server.abort();
@@ -1181,21 +1402,19 @@ mod tests {
         server.abort();
     }
 
-    #[tokio::test]
-    async fn revoking_all_sessions_closes_parked_sockets_only() {
-        let (parked_url, _d1, s1) = counting_browser().await;
-        let (held_url, _d2, s2) = counting_browser().await;
-        let pool = CdpPool::new();
-        pool.claim_existing(&parked_url, 1).await.unwrap();
-        pool.release_existing(&parked_url, 1, SharedSocketRelease::Park)
-            .await;
-        pool.claim_existing(&held_url, 2).await.unwrap();
-
-        assert_eq!(pool.inner.close_parked().await, 1);
-        assert_eq!(pool.shared_socket_holders(&parked_url).await, None);
-        assert_eq!(pool.shared_socket_holders(&held_url).await, Some(1));
-        s1.abort();
-        s2.abort();
+    #[test]
+    fn tab_policy_is_a_strict_subset_of_reviewed_existing_profile_commands() {
+        assert!(TAB_METHODS.windows(2).all(|w| w[0] < w[1]));
+        assert!(EXISTING_PROFILE_INTERNAL_METHODS
+            .windows(2)
+            .all(|w| w[0] < w[1]));
+        for method in TAB_METHODS {
+            assert!(CdpMethodPolicy::ExistingProfile.allows(method), "{method}");
+        }
+        for method in EXISTING_PROFILE_INTERNAL_METHODS {
+            assert!(!CdpMethodPolicy::allows_tab_command(method), "{method}");
+            assert!(CdpMethodPolicy::ExistingProfile.allows(method), "{method}");
+        }
     }
 
     #[tokio::test]
@@ -1211,6 +1430,9 @@ mod tests {
         conn.restrict_to_existing_profile();
 
         for method in [
+            "Browser.setDownloadBehavior",
+            "DOM.setFileInputFiles",
+            "DOMSnapshot.captureSnapshot",
             "Runtime.enable",
             "Target.setDiscoverTargets",
             "Page.addScriptToEvaluateOnNewDocument",
@@ -1286,7 +1508,7 @@ mod tests {
         }
         tokio::time::timeout(
             std::time::Duration::from_millis(500),
-            pool.release_existing(&url, 1, SharedSocketRelease::Close),
+            pool.release_existing(&url, 1),
         )
         .await
         .expect("grant release must not wait for the reconnect handshake");
@@ -1462,6 +1684,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn oversized_cdp_frame_is_rejected_before_reading_its_payload() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = ws.next().await;
+            // Advertise a frame above the bound, without allocating or sending
+            // its payload. The reader must reject the header, not await 64 MiB.
+            let mut header = vec![0x81, 127];
+            header.extend_from_slice(&((64_u64 * 1024 * 1024) + 1).to_be_bytes());
+            ws.get_mut().write_all(&header).await.unwrap();
+            let _ = ws.next().await;
+        });
+        let conn = CdpConnection::connect(&format!("ws://127.0.0.1:{port}/devtools/browser/limit"))
+            .await
+            .unwrap();
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            conn.call(None, "DOM.getDocument", json!({})),
+        )
+        .await
+        .expect("an oversized header must not wait for its payload")
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "CDP socket closed during DOM.getDocument"
+        );
+        assert!(conn.is_closed());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn fragmented_cdp_message_keeps_the_aggregate_size_bound() {
+        use tokio_tungstenite::tungstenite::protocol::frame::{
+            coding::{Data, OpCode},
+            Frame,
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = ws.next().await;
+            // Each frame fits, but the complete message exceeds 64 MiB.
+            for (opcode, size, final_frame) in [
+                (Data::Text, 32 * 1024 * 1024, false),
+                (Data::Continue, 32 * 1024 * 1024 + 1, true),
+            ] {
+                let frame = Frame::message(vec![b' '; size], OpCode::Data(opcode), final_frame);
+                if ws.send(Message::Frame(frame)).await.is_err() {
+                    return;
+                }
+            }
+            // Keep the peer open: EOF must not substitute for size rejection.
+            let _ = ws.next().await;
+        });
+        let conn = CdpConnection::connect(&format!("ws://127.0.0.1:{port}/devtools/browser/limit"))
+            .await
+            .unwrap();
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            conn.call(None, "DOM.getDocument", json!({})),
+        )
+        .await
+        .expect("an oversized fragmented message must be rejected")
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "CDP socket closed during DOM.getDocument"
+        );
+        assert!(conn.is_closed());
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn socket_close_fails_pending_calls_and_marks_the_connection() {
         // Raw server: accept, read one request, close without replying.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1499,6 +1800,44 @@ mod tests {
             "pool must redial a closed connection"
         );
         second.call(None, "Ping.pong", json!({})).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn try_evict_closes_unrestricted_entry_respects_contention_and_keeps_shared() {
+        let server = MockCdpServer::start(StdArc::new(|_| MockReply::ok(json!({})))).await;
+        let url = server.ws_url();
+        let pool = CdpPool::new();
+        let conn = pool.get(&url).await.unwrap();
+        let weak = StdArc::downgrade(&conn);
+
+        let guard = pool.lock_for_test().await;
+        assert!(
+            !pool.try_evict(&url),
+            "try_evict must report contention while the pool lock is held"
+        );
+        assert!(!conn.is_closed());
+        drop(guard);
+
+        assert!(pool.try_evict(&url));
+        assert!(
+            conn.is_closed(),
+            "eviction must close the removed connection"
+        );
+        drop(conn);
+        assert!(
+            weak.upgrade().is_none(),
+            "evicted connection must leave the pool immediately"
+        );
+
+        let shared = pool.claim_existing(&url, 1).await.unwrap();
+        assert!(pool.try_evict(&url));
+        assert!(
+            !shared.is_closed(),
+            "try_evict must never evict a grant-owned shared socket"
+        );
+        let retained = pool.get_existing(&url, 1).await.unwrap();
+        assert!(StdArc::ptr_eq(&shared, &retained));
+        pool.release_existing(&url, 1).await;
     }
 
     /// Live check against a real Chrome whose remote debugging was allowed in
@@ -1582,15 +1921,13 @@ mod tests {
             "each session gets its own flattened CDP session"
         );
 
-        pool.release_existing(&url, 1, SharedSocketRelease::Close)
-            .await;
+        pool.release_existing(&url, 1).await;
         log("session A: ended");
         let b = pool.get_existing(&url, 2).await.unwrap();
         attach_and_eval(b, target.clone()).await;
         log("session B: still working after A ended");
 
-        pool.release_existing(&url, 2, SharedSocketRelease::Park)
-            .await;
+        // Session B ends: its parked grant keeps holding generation 2.
         log("session B: ended (socket parked)");
         let t = std::time::Instant::now();
         let c = pool.claim_existing(&url, 3).await.unwrap();
@@ -1604,8 +1941,8 @@ mod tests {
         );
         attach_and_eval(c, target).await;
         log("session C: working on the parked socket without a prompt");
-        pool.release_existing(&url, 3, SharedSocketRelease::Close)
-            .await;
+        pool.release_existing(&url, 2).await;
+        pool.release_existing(&url, 3).await;
         log("session C: ended; socket closed");
     }
 }

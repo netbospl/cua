@@ -1,19 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! UIA-based enumeration of top-level windows.
-//!
-//! Walks the UI Automation tree from the desktop root and returns one entry
-//! per top-level interactable window. UIA surfaces modern containers (WebView2
-//! hosts, packaged-UWP frames, browser windows whose chrome lives inside a
-//! container HWND) with their real title and bounds — which `EnumWindows`
-//! either misses or returns with a misleading parent HWND.
-//!
-//! The result is shape-compatible with `crate::win32::windows::WindowInfo`
-//! (returned as `WindowInfo` directly) so the existing pipeline that consumes
-//! `list_windows` output keeps working unchanged. Each record's `hwnd` is the
-//! UIA element's `NativeWindowHandle` — i.e. an honest Win32 HWND that downstream
-//! code can pass to `GetWindowRect`, `PostMessage`, etc.
+//! Bounded UI Automation calls: the process-wide single-flight gate, the
+//! desktop health probe, point/accelerator invocation and the pointer-shape
+//! hit-test. Window listing does not use UIA (see `crate::win32::windows`).
 
 // We pattern-match against `UIA_*ControlTypeId` constants from the `windows`
 // crate, which use mixed case we can't rename. The lint's suggested rewrite
@@ -26,43 +16,34 @@ use std::sync::{mpsc, Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
 
-use cua_driver_core::single_flight::SingleFlight;
+use cua_driver_core::single_flight::{SingleFlight, SingleFlightPermit};
 
 use anyhow::{bail, Context};
-use windows::core::{Interface, BSTR};
-use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::Graphics::Dwm::{
-    DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
-};
+use windows::core::Interface;
+use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
+use windows::Win32::System::Variant::VT_BSTR;
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
-    IUIAutomationTogglePattern, TreeScope_Children, TreeScope_Subtree,
-    UIA_AcceleratorKeyPropertyId, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
+    IUIAutomationTogglePattern, TreeScope_Element, TreeScope_Subtree, UIA_AcceleratorKeyPropertyId,
+    UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ControlTypePropertyId,
     UIA_HyperlinkControlTypeId, UIA_InvokePatternId, UIA_ListItemControlTypeId,
     UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId, UIA_SplitButtonControlTypeId,
     UIA_TabItemControlTypeId, UIA_TogglePatternId, UIA_TreeItemControlTypeId, UIA_CONTROLTYPE_ID,
     UIA_PROPERTY_ID,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
-    GetAncestor, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-    IsIconic, IsWindow, IsWindowVisible, GA_ROOT,
-};
-
-use crate::win32::windows::WindowInfo;
 
 /// HRESULT for "COM already initialized in another mode on this thread."
 /// Returned by `CoInitializeEx` when something else (a previous call in the
 /// same task, or a library on the same OS thread) picked a different
 /// apartment. Safe to ignore — COM is up either way.
 const RPC_E_CHANGED_MODE: i32 = -2147417850; // 0x80010106
-/// Desktop child enumeration: one wedged provider must not stall list_windows.
-const DESKTOP_CALL_TIMEOUT: Duration = Duration::from_secs(2);
 /// Subtree scans: keep the pre-existing interactive operation budget.
 const SUBTREE_OP_TIMEOUT: Duration = Duration::from_secs(4);
-/// Health probes can tolerate the same budget without delaying window listing.
+/// Health probes run on their own single-flight gate with the same budget so
+/// a cold COM/UIA activation can finish without blocking indefinitely.
 const HEALTH_PROBE_TIMEOUT: Duration = SUBTREE_OP_TIMEOUT;
 
 pub(crate) enum UiaDeadlineError {
@@ -78,6 +59,17 @@ pub(crate) enum UiaDeadlineError {
 /// actually returns. Retries fail fast instead of stranding more threads, then
 /// resume as soon as the provider call returns (no cooldown).
 fn uia_single_flight() -> &'static Arc<SingleFlight> {
+    static GATE: OnceLock<Arc<SingleFlight>> = OnceLock::new();
+    GATE.get_or_init(|| Arc::new(SingleFlight::new(Duration::ZERO)))
+}
+
+/// Dedicated single-flight gate for the UIA health probe.
+///
+/// Kept separate from [`uia_single_flight`] so a slow diagnostic probe cannot
+/// starve targeted UIA calls (click, hotkey, pointer shape), and an in-flight
+/// call against one slow window cannot cause `doctor` or `health_report` to
+/// report UI Automation as unavailable.
+fn health_probe_single_flight() -> &'static Arc<SingleFlight> {
     static GATE: OnceLock<Arc<SingleFlight>> = OnceLock::new();
     GATE.get_or_init(|| Arc::new(SingleFlight::new(Duration::ZERO)))
 }
@@ -103,17 +95,31 @@ where
         );
         return Err(UiaDeadlineError::Busy);
     };
+    run_uia_admitted(permit, stage, timeout, fallback, f)
+}
 
+/// Run `f` on a dedicated thread that holds `permit` until `f` returns.
+fn run_uia_admitted<T, F>(
+    permit: SingleFlightPermit,
+    stage: &'static str,
+    timeout: Duration,
+    fallback: &'static str,
+    f: F,
+) -> Result<T, UiaDeadlineError>
+where
+    T: Send + 'static,
+    F: FnOnce(Arc<AtomicBool>) -> T + Send + 'static,
+{
     let (tx, rx) = mpsc::channel();
-    let cancelled = permit.timeout_flag();
+    let deadline = permit.deadline();
     let worker_cancelled = permit.timeout_flag();
     let spawn = thread::Builder::new()
         .name(format!("cua-uia-{stage}"))
-        .spawn(move || {
-            let _permit = permit;
+        .spawn(crate::dpi::owned_thread(move || {
             let result = f(worker_cancelled);
+            drop(permit);
             let _ = tx.send(result);
-        });
+        }));
 
     if let Err(e) = spawn {
         // The unspawned closure, and with it the permit, is already dropped,
@@ -125,10 +131,10 @@ where
     match rx.recv_timeout(timeout) {
         Ok(result) => Ok(result),
         Err(mpsc::RecvTimeoutError::Timeout) => {
-            cancelled.store(true, Ordering::Release);
+            deadline.expire();
             tracing::warn!(
                 target: "uia_windows_enum",
-                "UIA {stage} exceeded {}ms; falling back to {fallback}; no other UIA worker will start until this provider call returns",
+                "UIA {stage} exceeded {}ms; falling back to {fallback}; no other UIA worker on this gate will start until this provider call returns",
                 timeout.as_millis()
             );
             Err(UiaDeadlineError::Timeout)
@@ -166,20 +172,135 @@ where
     run_uia_single_flight(uia_single_flight(), stage, timeout, fallback, f)
 }
 
-pub(crate) fn run_focused_document_uia<T, F>(f: F) -> Result<T, UiaDeadlineError>
+/// How a deadline-bounded pattern action on a cached element ended.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PatternActionWait<T> {
+    /// The worker returned before the deadline.
+    Finished(T),
+    /// The provider call started and has not returned. A synchronous pattern
+    /// such as `Invoke` runs the app's handler before it returns, so a handler
+    /// that opens a modal dialog keeps the call open until the dialog closes.
+    Started,
+    /// The provider did not reach the call before the deadline, and the call
+    /// was cancelled, so nothing was sent.
+    NotStarted,
+}
+
+const PATTERN_ACTION_PENDING: u8 = 0;
+const PATTERN_ACTION_STARTED: u8 = 1;
+const PATTERN_ACTION_CANCELLED: u8 = 2;
+
+/// Passed to the worker of [`run_pattern_action_with_deadline`]. The worker
+/// calls [`PatternActionStart::begin`] right before the provider call and
+/// skips the call when it returns `false`.
+pub(crate) struct PatternActionStart(Arc<std::sync::atomic::AtomicU8>);
+
+impl PatternActionStart {
+    /// Claim the provider call. `false` once the caller's deadline has passed.
+    pub(crate) fn begin(&self) -> bool {
+        self.0
+            .compare_exchange(
+                PATTERN_ACTION_PENDING,
+                PATTERN_ACTION_STARTED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+}
+
+/// Run a pattern action on its own COM (MTA) thread and wait at most `timeout`
+/// for it.
+///
+/// This stays outside the process-wide UIA gate: a handler blocked on a modal
+/// dialog can hold its thread for as long as the dialog stays open, and the
+/// gate would refuse every other UIA call for that whole time. The stranded
+/// thread ends when the provider call returns.
+pub(crate) fn run_pattern_action_with_deadline<T, F>(
+    stage: &'static str,
+    timeout: Duration,
+    f: F,
+) -> PatternActionWait<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&PatternActionStart) -> T + Send + 'static,
+{
+    let state = Arc::new(std::sync::atomic::AtomicU8::new(PATTERN_ACTION_PENDING));
+    let start = PatternActionStart(state.clone());
+    let (tx, rx) = mpsc::channel();
+    let spawn = thread::Builder::new()
+        .name(format!("cua-uia-{stage}"))
+        .spawn(crate::dpi::owned_thread(move || {
+            // `f` releases every interface it holds before it returns, so
+            // they all drop before CoUninitialize.
+            let _com = ComInit::new();
+            let _ = tx.send(f(&start));
+        }));
+    if let Err(e) = spawn {
+        tracing::warn!(target: "uia_windows_enum", "failed to spawn UIA {stage} thread: {e}");
+        return PatternActionWait::NotStarted;
+    }
+    if let Ok(result) = rx.recv_timeout(timeout) {
+        return PatternActionWait::Finished(result);
+    }
+    let cancelled = state
+        .compare_exchange(
+            PATTERN_ACTION_PENDING,
+            PATTERN_ACTION_CANCELLED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_ok();
+    if cancelled {
+        tracing::warn!(
+            target: "uia_windows_enum",
+            "UIA {stage} provider did not answer within {}ms; nothing was sent",
+            timeout.as_millis()
+        );
+        PatternActionWait::NotStarted
+    } else {
+        tracing::info!(
+            target: "uia_windows_enum",
+            "UIA {stage} has not returned after {}ms; its handler is still running",
+            timeout.as_millis()
+        );
+        PatternActionWait::Started
+    }
+}
+
+/// Deadline for one pattern action on a cached element. Matches the budget of
+/// the coordinate Invoke route.
+pub(crate) const PATTERN_ACTION_TIMEOUT: Duration = SUBTREE_OP_TIMEOUT;
+
+/// Run a focused-document probe for `target`. The error carries whether the
+/// probe it concerns is for `target`: always for a timeout, and for `Busy`
+/// only when the probe still holding the gate was admitted for that window.
+pub(crate) fn run_focused_document_uia<T, F>(
+    target: u64,
+    f: F,
+) -> Result<T, (UiaDeadlineError, bool)>
 where
     T: Send + 'static,
     F: FnOnce(Arc<AtomicBool>) -> T + Send + 'static,
 {
     static GATE: OnceLock<Arc<SingleFlight>> = OnceLock::new();
-    const FOCUSED_DOCUMENT_PROBE_TIMEOUT: Duration = Duration::from_millis(200);
-    run_uia_single_flight(
-        GATE.get_or_init(|| Arc::new(SingleFlight::new(Duration::ZERO))),
+    const FOCUSED_DOCUMENT_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+    let gate = GATE.get_or_init(|| Arc::new(SingleFlight::new(Duration::ZERO)));
+    let permit = gate.try_acquire_for(target).map_err(|holder| {
+        tracing::debug!(
+            target: "uia_windows_enum",
+            "UIA focused document typing skipped while another provider call is in flight"
+        );
+        (UiaDeadlineError::Busy, holder == Some(target))
+    })?;
+    run_uia_admitted(
+        permit,
         "focused document typing",
         FOCUSED_DOCUMENT_PROBE_TIMEOUT,
-        "native typing if no write started; otherwise an unknown-effect result without retry",
+        "an error without typing if no write started; otherwise an unknown-effect result without retry",
         f,
     )
+    .map_err(|error| (error, true))
 }
 
 struct ComInit {
@@ -207,100 +328,58 @@ impl Drop for ComInit {
 }
 
 /// Build an IUIAutomation instance after COM is initialized.
+fn create_uia() -> windows::core::Result<IUIAutomation> {
+    let result = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) };
+    if let Err(ref e) = result {
+        tracing::warn!(target: "uia_windows_enum", "CoCreateInstance(CUIAutomation) failed: {e}");
+    }
+    result
+}
+
 fn get_uia() -> Option<IUIAutomation> {
-    match unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) } {
-        Ok(a) => Some(a),
-        Err(e) => {
-            tracing::warn!(target: "uia_windows_enum", "CoCreateInstance(CUIAutomation) failed: {e}");
-            None
-        }
-    }
+    create_uia().ok()
 }
 
-/// Enumerate top-level windows visible to UI Automation.
+/// Verify that UI Automation can be activated and read the cached desktop root
+/// element for `cua-driver doctor` and `health_report`.
 ///
-/// Returns one `WindowInfo` per non-offscreen child of the UIA desktop root
-/// whose `NativeWindowHandle` is non-null and resolves to a window with a
-/// non-empty title. Windows whose HWND is zero (pure UIA virtual elements,
-/// rare) are skipped because the rest of the driver pipeline keys off HWND.
-///
-/// Returns an empty vec on any UIA failure — callers should treat UIA as a
-/// best-effort source and union with `EnumWindows`.
-pub fn enumerate_top_level_windows() -> Vec<WindowInfo> {
-    run_uia_with_deadline(
-        "desktop enumeration",
-        DESKTOP_CALL_TIMEOUT,
-        "Win32-only window list",
-        enumerate_top_level_windows_unbounded,
-    )
-    .unwrap_or_default()
-}
-
-fn enumerate_top_level_windows_unbounded() -> Vec<WindowInfo> {
-    // Keep this first so COM interfaces drop before CoUninitialize.
-    let _com = ComInit::new();
-    let uia = match get_uia() {
-        Some(u) => u,
-        None => return Vec::new(),
-    };
-
-    unsafe {
-        let root = match uia.GetRootElement() {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::debug!(target: "uia_windows_enum", "GetRootElement failed: {e}");
-                return Vec::new();
-            }
-        };
-        let condition = match uia.CreateTrueCondition() {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::debug!(target: "uia_windows_enum", "CreateTrueCondition failed: {e}");
-                return Vec::new();
-            }
-        };
-        let children = match root.FindAll(TreeScope_Children, &condition) {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::debug!(target: "uia_windows_enum", "FindAll(Children) failed: {e}");
-                return Vec::new();
-            }
-        };
-
-        let count = children.Length().unwrap_or(0);
-        let mut out: Vec<WindowInfo> = Vec::with_capacity(count as usize);
-        for i in 0..count {
-            let elem = match children.GetElement(i) {
-                Ok(e) => e,
-                Err(_) => continue,
-            };
-            if let Some(info) = window_info_from_uia_element(&elem) {
-                out.push(info);
-            }
-        }
-        out
-    }
-}
-
-/// Exercise the real desktop enumeration call shape for `cua-driver doctor`
-/// without allowing health checks to bypass the process-wide single-flight
-/// bound used by window and interaction tools.
+/// Window listing uses Win32 exclusively (see `crate::win32::windows`), and
+/// UIA tools target individual HWNDs, so the probe intentionally avoids
+/// desktop-wide `FindAll(TreeScope_Children, ...)`: enumerating every
+/// top-level child queries every window's provider (including invisible
+/// background helper windows that do not service `WM_GETOBJECT`), causing a
+/// single hung unrelated app to fail the health check even when UIA is healthy
+/// (#3895).
 pub(crate) fn probe_desktop_availability() -> Result<(), String> {
-    match run_uia_with_deadline(
-        "health probe",
+    probe_availability_with_gate(
+        health_probe_single_flight(),
         HEALTH_PROBE_TIMEOUT,
-        "Win32-only window tools",
         probe_desktop_availability_unbounded,
+    )
+}
+
+fn probe_availability_with_gate<F>(
+    gate: &Arc<SingleFlight>,
+    timeout: Duration,
+    probe: F,
+) -> Result<(), String>
+where
+    F: FnOnce() -> Result<(), String> + Send + 'static,
+{
+    match run_uia_single_flight(
+        gate,
+        "health probe",
+        timeout,
+        "unverified UIA health",
+        |_| probe(),
     ) {
         Ok(result) => result,
-        Err(UiaDeadlineError::Timeout) => Err(format!(
-            "UI Automation desktop enumeration exceeded {}ms; a UIA provider may be hung. Window tools will fall back to Win32-only enumeration until it recovers.",
-            HEALTH_PROBE_TIMEOUT.as_millis()
-        )),
-        Err(UiaDeadlineError::Busy) => Err(
-            "UI Automation is busy with an earlier timed-out provider call; window tools are temporarily using Win32-only enumeration."
-                .to_owned(),
+        Err(UiaDeadlineError::Timeout) => Err(
+            crate::diagnostics::ui_automation_probe_timeout_error(timeout),
         ),
+        Err(UiaDeadlineError::Busy) => {
+            Err(crate::diagnostics::UIA_HEALTH_PROBE_BUSY_ERROR.to_owned())
+        }
         Err(UiaDeadlineError::Unavailable) => {
             Err("UI Automation health worker is unavailable".to_owned())
         }
@@ -311,17 +390,23 @@ fn probe_desktop_availability_unbounded() -> Result<(), String> {
     // Declared first so UIA interfaces are released before COM is uninitialized.
     let _com = ComInit::new();
     let automation =
-        get_uia().ok_or_else(|| "CoCreateInstance(CUIAutomation) failed".to_owned())?;
+        create_uia().map_err(|e| format!("CoCreateInstance(CUIAutomation) failed: {e}"))?;
     unsafe {
+        let cache_req = automation
+            .CreateCacheRequest()
+            .map_err(|e| format!("CreateCacheRequest: {e}"))?;
+        cache_req
+            .SetTreeScope(TreeScope_Element)
+            .map_err(|e| format!("SetTreeScope(TreeScope_Element): {e}"))?;
+        cache_req
+            .AddProperty(UIA_ControlTypePropertyId)
+            .map_err(|e| format!("AddProperty(ControlType): {e}"))?;
         let root = automation
-            .GetRootElement()
-            .map_err(|e| format!("GetRootElement: {e}"))?;
-        let condition = automation
-            .CreateTrueCondition()
-            .map_err(|e| format!("CreateTrueCondition: {e}"))?;
-        let _children = root
-            .FindAll(TreeScope_Children, &condition)
-            .map_err(|e| format!("FindAll(TreeScope_Children): {e}"))?;
+            .GetRootElementBuildCache(&cache_req)
+            .map_err(|e| format!("GetRootElementBuildCache: {e}"))?;
+        let _ = root
+            .CachedControlType()
+            .map_err(|e| format!("CachedControlType: {e}"))?;
     }
     Ok(())
 }
@@ -751,10 +836,8 @@ fn read_current_bstr(
 ) -> Option<String> {
     unsafe {
         let variant = element.GetCurrentPropertyValue(property_id).ok()?;
-        if variant.as_raw().Anonymous.Anonymous.vt == 8 {
-            let bstr = BSTR::from_raw(variant.as_raw().Anonymous.Anonymous.Anonymous.bstrVal);
-            let s = bstr.to_string();
-            std::mem::forget(bstr);
+        if variant.vt() == VT_BSTR {
+            let s = variant.Anonymous.Anonymous.Anonymous.bstrVal.to_string();
             let trimmed = s.trim();
             if trimmed.is_empty() {
                 None
@@ -902,189 +985,10 @@ fn extract_shortcut_from_name(name: &str) -> Option<String> {
     }
 }
 
-/// Build a `WindowInfo` from a single UIA child element of the desktop root.
-/// Returns `None` if the element doesn't correspond to a real, on-screen,
-/// non-empty-titled HWND.
-unsafe fn window_info_from_uia_element(elem: &IUIAutomationElement) -> Option<WindowInfo> {
-    // NativeWindowHandle is an i32-sized handle in UIA; cast to HWND.
-    let raw = elem.CurrentNativeWindowHandle().ok()?;
-    if raw.0.is_null() {
-        return None;
-    }
-    let hwnd = HWND(raw.0);
-
-    // UIA is authoritative about whether the provider considers the element
-    // off-screen. An unknown value is tolerated for normal UIA geometry, but
-    // the Win32 fallback below requires an explicit `false`.
-    let is_offscreen = elem.CurrentIsOffscreen().ok().map(|flag| flag.as_bool());
-    if let Some(true) = is_offscreen {
-        return None;
-    }
-
-    let prefer_win32_bounds = !elem
-        .CurrentBoundingRectangle()
-        .ok()
-        .is_some_and(rect_is_valid);
-
-    if !IsWindow(hwnd).as_bool() {
-        return None;
-    }
-
-    // A UIA desktop child must still resolve to the same top-level HWND.
-    // Reject child/inherited handles before reading any identity or geometry.
-    if GetAncestor(hwnd, GA_ROOT) != hwnd {
-        return None;
-    }
-
-    // Resolve pid via the standard Win32 path. We deliberately do not trust
-    // the UIA ProcessId property here because the rest of the driver indexes
-    // windows by (hwnd, pid) tuples obtained from `GetWindowThreadProcessId`,
-    // and we want bit-identical agreement.
-    let mut pid: u32 = 0;
-    let thread_id = GetWindowThreadProcessId(hwnd, Some(&mut pid));
-    if thread_id == 0 || pid == 0 {
-        return None;
-    }
-
-    if prefer_win32_bounds {
-        // The element came from this process's UIA desktop root, which already
-        // constrains it to the caller's desktop and session. For the exceptional
-        // Win32 path, also require an explicitly on-screen, capturable window.
-        if is_offscreen != Some(false)
-            || !IsWindowVisible(hwnd).as_bool()
-            || IsIconic(hwnd).as_bool()
-            || window_is_cloaked(hwnd)
-        {
-            return None;
-        }
-        let uia_pid = elem.CurrentProcessId().ok()?;
-        if uia_pid <= 0 || uia_pid as u32 != pid {
-            return None;
-        }
-    }
-
-    let (x, y, width, height) = window_bounds(hwnd, prefer_win32_bounds)?;
-
-    if prefer_win32_bounds {
-        // Re-read both sides of the identity after geometry lookup so a stale
-        // or reused HWND cannot be accepted as the original UIA window.
-        let mut pid_after = 0u32;
-        let thread_after = GetWindowThreadProcessId(hwnd, Some(&mut pid_after));
-        if !IsWindow(hwnd).as_bool()
-            || elem.CurrentNativeWindowHandle().ok() != Some(hwnd)
-            || elem
-                .CurrentProcessId()
-                .ok()
-                .is_none_or(|candidate| candidate <= 0 || candidate as u32 != pid)
-            || thread_after != thread_id
-            || pid_after != pid
-        {
-            return None;
-        }
-    }
-
-    // Title — prefer Win32 GetWindowTextW for parity with the EnumWindows path.
-    // UIA's `CurrentName` sometimes returns the AX-friendly label (e.g. the
-    // tab title) instead of the OS-level window caption, which would diverge
-    // from any caller already keyed on the GetWindowText value.
-    let title_len = GetWindowTextLengthW(hwnd);
-    if title_len == 0 {
-        return None;
-    }
-    let mut buf = vec![0u16; (title_len + 1) as usize];
-    GetWindowTextW(hwnd, &mut buf);
-    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    let title = String::from_utf16_lossy(&buf[..len]);
-    if title.trim().is_empty() {
-        return None;
-    }
-
-    Some(WindowInfo {
-        hwnd: hwnd.0 as u64,
-        pid,
-        title,
-        x,
-        y,
-        width,
-        height,
-        is_on_screen: true,
-        minimized: false,
-    })
-}
-
-fn rect_is_valid(rect: RECT) -> bool {
-    rect.right > rect.left && rect.bottom > rect.top
-}
-
-fn window_is_cloaked(hwnd: HWND) -> bool {
-    let mut cloaked = 0u32;
-    unsafe {
-        DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAKED,
-            &mut cloaked as *mut u32 as *mut _,
-            std::mem::size_of::<u32>() as u32,
-        )
-        .is_err()
-            || cloaked != 0
-    }
-}
-
-fn select_window_rect(
-    prefer_win32: bool,
-    dwm_rect: Option<RECT>,
-    win32_rect: Option<RECT>,
-) -> Option<RECT> {
-    if prefer_win32 {
-        win32_rect.filter(|rect| rect_is_valid(*rect))
-    } else {
-        dwm_rect
-            .filter(|rect| rect_is_valid(*rect))
-            .or_else(|| win32_rect.filter(|rect| rect_is_valid(*rect)))
-    }
-}
-
-/// Bounds via DWM extended frame (excludes drop-shadow on W11) with
-/// `GetWindowRect` fallback. Invalid UIA geometry prefers the latter directly.
-/// The driver is Per-Monitor V2 aware, so both sources use physical pixels.
-fn window_bounds(hwnd: HWND, prefer_win32: bool) -> Option<(i32, i32, i32, i32)> {
-    unsafe {
-        let mut dwm_rect = RECT::default();
-        let dwm_rect = DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_EXTENDED_FRAME_BOUNDS,
-            &mut dwm_rect as *mut RECT as *mut _,
-            std::mem::size_of::<RECT>() as u32,
-        )
-        .ok()
-        .map(|()| dwm_rect);
-
-        // API success does not guarantee usable geometry. This is the actual
-        // source-selection rule: invalid DWM data falls through to Win32 too.
-        let need_win32 = prefer_win32 || dwm_rect.is_none_or(|rect| !rect_is_valid(rect));
-        let mut win32_rect = RECT::default();
-        let win32_rect = need_win32
-            .then(|| {
-                GetWindowRect(hwnd, &mut win32_rect)
-                    .ok()
-                    .map(|()| win32_rect)
-            })
-            .flatten();
-
-        let rect = select_window_rect(prefer_win32, dwm_rect, win32_rect)?;
-        Some((
-            rect.left,
-            rect.top,
-            rect.right - rect.left,
-            rect.bottom - rect.top,
-        ))
-    }
-}
-
 /// Hit chain (nearest first), each node's bounds `[x, y, w, h]`, and whether
 /// the hit is inside a `Document`.
 pub(crate) type PointShapeChain = (
-    Vec<crate::pointer_shape_map::UiaHitNode>,
+    Vec<cua_driver_core::pointer_shape_map::UiaHitNode>,
     Vec<Option<[f64; 4]>>,
     bool,
 );
@@ -1096,7 +1000,7 @@ const POINT_SHAPE_TIMEOUT: Duration = Duration::from_millis(150);
 const POINT_SHAPE_DOCUMENT_DEPTH: usize = 16;
 
 /// The element under screen point `(sx, sy)` and up to three generic
-/// ancestors, as [`crate::pointer_shape_map::UiaHitNode`]s, plus whether the
+/// ancestors, as [`cua_driver_core::pointer_shape_map::UiaHitNode`]s, plus whether the
 /// hit sits inside a `Document` and each node's bounding rectangle
 /// (`[x, y, w, h]`).
 ///
@@ -1117,7 +1021,7 @@ pub(crate) fn point_shape_chain(sx: i32, sy: i32) -> Option<PointShapeChain> {
 }
 
 fn point_shape_chain_unbounded(sx: i32, sy: i32) -> Option<PointShapeChain> {
-    use crate::pointer_shape_map::{control_type, is_generic_control, UiaHitNode};
+    use cua_driver_core::pointer_shape_map::{control_type, is_generic_control, UiaHitNode};
     use windows::Win32::Foundation::POINT;
     use windows::Win32::UI::Accessibility::{
         IUIAutomationValuePattern, UIA_TextPatternId, UIA_ValuePatternId,
@@ -1188,7 +1092,53 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
     use std::time::Instant;
-    use windows::Win32::Foundation::RECT;
+
+    #[test]
+    fn pattern_action_returns_while_its_handler_still_runs() {
+        let (release, wait) = mpsc::channel::<()>();
+        let started = Instant::now();
+        let outcome = run_pattern_action_with_deadline(
+            "test modal handler",
+            Duration::from_secs(1),
+            move |start| {
+                assert!(start.begin());
+                let _ = wait.recv();
+            },
+        );
+        assert_eq!(outcome, PatternActionWait::Started);
+        assert!(started.elapsed() < Duration::from_secs(10));
+        release.send(()).unwrap();
+    }
+
+    #[test]
+    fn pattern_action_skips_a_call_its_provider_reached_too_late() {
+        let (release, wait) = mpsc::channel::<()>();
+        let (report, reported) = mpsc::channel::<bool>();
+        let outcome = run_pattern_action_with_deadline(
+            "test silent provider",
+            Duration::from_millis(50),
+            move |start| {
+                let _ = wait.recv();
+                let _ = report.send(start.begin());
+            },
+        );
+        assert_eq!(outcome, PatternActionWait::NotStarted);
+        release.send(()).unwrap();
+        assert_eq!(
+            reported.recv_timeout(Duration::from_secs(5)),
+            Ok(false),
+            "a cancelled action must not reach its provider call"
+        );
+    }
+
+    #[test]
+    fn pattern_action_reports_a_prompt_result() {
+        let outcome =
+            run_pattern_action_with_deadline("test prompt", Duration::from_secs(5), |start| {
+                start.begin()
+            });
+        assert_eq!(outcome, PatternActionWait::Finished(true));
+    }
 
     #[test]
     fn point_invoke_preserves_worker_outcomes() {
@@ -1230,38 +1180,32 @@ mod tests {
         }
     }
 
-    fn rect() -> RECT {
-        RECT {
-            left: 200,
-            top: 52,
-            right: 1400,
-            bottom: 852,
-        }
-    }
-
     #[test]
-    fn invalid_uia_bounds_prefer_the_reported_win32_rect() {
-        let win32 = rect();
-        assert_eq!(select_window_rect(true, None, Some(win32)), Some(win32));
-    }
+    fn a_busy_focused_document_probe_names_the_window_it_was_admitted_for() {
+        const TARGET: u64 = 0x1234;
+        const OTHER: u64 = 0x5678;
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let first = thread::spawn(move || {
+            run_focused_document_uia(TARGET, move |_| {
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                7
+            })
+        });
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
 
-    #[test]
-    fn normal_windows_keep_valid_dwm_geometry() {
-        let dwm = rect();
-        let mut win32 = dwm;
-        win32.left -= 8;
-        assert_eq!(select_window_rect(false, Some(dwm), Some(win32)), Some(dwm));
-    }
+        assert!(matches!(
+            run_focused_document_uia(TARGET, |_| 0),
+            Err((UiaDeadlineError::Busy, true))
+        ));
+        assert!(matches!(
+            run_focused_document_uia(OTHER, |_| 0),
+            Err((UiaDeadlineError::Busy, false))
+        ));
 
-    #[test]
-    fn invalid_dwm_geometry_falls_through_and_invalid_win32_fails_closed() {
-        let empty = RECT::default();
-        let win32 = rect();
-        assert_eq!(
-            select_window_rect(false, Some(empty), Some(win32)),
-            Some(win32)
-        );
-        assert!(select_window_rect(true, Some(win32), Some(empty)).is_none());
+        release_tx.send(()).unwrap();
+        let _ = first.join().unwrap();
     }
 
     #[test]
@@ -1347,5 +1291,214 @@ mod tests {
         assert!(matches!(recovered, Ok(42)));
         assert_eq!(starts.load(Ordering::Acquire), 2);
         assert_eq!(max_active.load(Ordering::Acquire), 1);
+    }
+
+    fn wait_for_gate_open(gate: &SingleFlight) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while gate.is_in_flight() && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        assert!(!gate.is_in_flight(), "gate did not reopen after release");
+    }
+
+    #[test]
+    fn health_probe_gate_is_isolated_from_interaction_gate() {
+        assert!(
+            !Arc::ptr_eq(health_probe_single_flight(), uia_single_flight()),
+            "health probe must not share the interaction single-flight gate"
+        );
+
+        let probe_gate = Arc::new(SingleFlight::new(Duration::ZERO));
+        let interaction_gate = Arc::new(SingleFlight::new(Duration::ZERO));
+
+        // A wedged interaction call must not make the health probe report busy.
+        let (int_started_tx, int_started_rx) = mpsc::channel();
+        let (int_release_tx, int_release_rx) = mpsc::channel::<()>();
+        let timed_out = run_uia_single_flight(
+            &interaction_gate,
+            "test interaction",
+            Duration::from_millis(20),
+            "test",
+            move |_| {
+                int_started_tx.send(()).unwrap();
+                let _ = int_release_rx.recv();
+            },
+        );
+        assert!(matches!(timed_out, Err(UiaDeadlineError::Timeout)));
+        int_started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(
+            probe_availability_with_gate(&probe_gate, Duration::from_secs(1), || Ok(())),
+            Ok(())
+        );
+        int_release_tx.send(()).unwrap();
+        wait_for_gate_open(&interaction_gate);
+
+        // A wedged health probe returns degraded timeout/busy without blocking
+        // targeted interaction calls on the interaction gate.
+        let (probe_started_tx, probe_started_rx) = mpsc::channel();
+        let (probe_release_tx, probe_release_rx) = mpsc::channel::<()>();
+        let timeout_err =
+            probe_availability_with_gate(&probe_gate, Duration::from_millis(20), move || {
+                probe_started_tx.send(()).unwrap();
+                let _ = probe_release_rx.recv();
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(timeout_err.starts_with(crate::diagnostics::UIA_HEALTH_PROBE_TIMEOUT_PREFIX));
+        assert!(crate::diagnostics::is_degraded_ui_automation_error(
+            &timeout_err
+        ));
+        probe_started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap();
+
+        let busy_err = probe_availability_with_gate(&probe_gate, Duration::from_secs(1), || Ok(()))
+            .unwrap_err();
+        assert_eq!(busy_err, crate::diagnostics::UIA_HEALTH_PROBE_BUSY_ERROR);
+        assert!(crate::diagnostics::is_degraded_ui_automation_error(
+            &busy_err
+        ));
+
+        let interaction = run_uia_single_flight(
+            &interaction_gate,
+            "test interaction",
+            Duration::from_secs(1),
+            "test",
+            |_| 7,
+        );
+        assert!(matches!(interaction, Ok(7)));
+
+        probe_release_tx.send(()).unwrap();
+        wait_for_gate_open(&probe_gate);
+
+        // Hard activation failures propagate verbatim and are not degraded.
+        let activation_err =
+            "CoCreateInstance(CUIAutomation) failed: Class not registered (0x80040154)";
+        let err = probe_availability_with_gate(&probe_gate, Duration::from_secs(1), move || {
+            Err(activation_err.to_owned())
+        })
+        .unwrap_err();
+        assert_eq!(err, activation_err);
+        assert!(!crate::diagnostics::is_degraded_ui_automation_error(&err));
+        assert_eq!(
+            probe_availability_with_gate(&probe_gate, Duration::from_secs(1), || Ok(())),
+            Ok(())
+        );
+    }
+
+    const HUNG_HIDDEN_HOST_ENV: &str = "CUA_TEST_UIA_PROBE_HUNG_HOST";
+
+    /// Child-process half of [`probe_ignores_hung_hidden_top_level_windows`]:
+    /// creates hidden top-level windows whose threads never pump messages so
+    /// cross-process `WM_GETOBJECT` queries against them stall.
+    #[test]
+    #[ignore = "spawned by probe_ignores_hung_hidden_top_level_windows"]
+    fn hung_hidden_windows_host() {
+        use std::io::Write;
+        use windows::core::w;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, WINDOW_EX_STYLE, WINDOW_STYLE,
+        };
+
+        if std::env::var_os(HUNG_HIDDEN_HOST_ENV).is_none() {
+            return;
+        }
+        const WINDOW_COUNT: usize = 3;
+        let (ready_tx, ready_rx) = mpsc::channel();
+        for _ in 0..WINDOW_COUNT {
+            let tx = ready_tx.clone();
+            thread::spawn(move || {
+                let _hwnd = unsafe {
+                    CreateWindowExW(
+                        WINDOW_EX_STYLE(0),
+                        w!("STATIC"),
+                        w!(""),
+                        WINDOW_STYLE(0),
+                        0,
+                        0,
+                        0,
+                        0,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                }
+                .expect("create hidden unpumped top-level window");
+                let _ = tx.send(());
+                thread::sleep(Duration::from_secs(120));
+            });
+        }
+        for _ in 0..WINDOW_COUNT {
+            ready_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("hidden window thread ready");
+        }
+        println!("ready={WINDOW_COUNT}");
+        let _ = std::io::stdout().flush();
+        thread::sleep(Duration::from_secs(120));
+    }
+
+    struct KillChildOnDrop(std::process::Child);
+
+    impl Drop for KillChildOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// #3895: hidden top-level windows whose threads do not pump messages must
+    /// not cause the UIA health probe to time out.
+    #[test]
+    #[ignore = "spawns unpumped hidden top-level windows in a child process; ci-rust-windows.yml selects it"]
+    fn probe_ignores_hung_hidden_top_level_windows() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+
+        let host_test = module_path!()
+            .split_once("::")
+            .map(|(_, path)| format!("{path}::hung_hidden_windows_host"))
+            .expect("crate-qualified module path");
+        let mut child = Command::new(std::env::current_exe().expect("test binary"))
+            .args([host_test.as_str(), "--exact", "--ignored", "--nocapture"])
+            .env(HUNG_HIDDEN_HOST_ENV, "1")
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn hung hidden window host");
+        let stdout = child.stdout.take().expect("host stdout");
+        let _host = KillChildOnDrop(child);
+
+        let (ready_tx, ready_rx) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if line.trim() == "ready=3" {
+                    let _ = ready_tx.send(());
+                    return;
+                }
+            }
+        });
+        ready_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("hung hidden window host ready");
+
+        let mut result = probe_desktop_availability();
+        for _ in 0..100 {
+            match &result {
+                Err(e) if e.contains("UI Automation is busy") => {
+                    thread::sleep(Duration::from_millis(100));
+                    result = probe_desktop_availability();
+                }
+                _ => break,
+            }
+        }
+        if let Err(e) = result {
+            let non_interactive = crate::diagnostics::current_session_id() == Some(0)
+                || crate::diagnostics::is_non_interactive_error(&e);
+            assert!(
+                non_interactive,
+                "UIA health probe failed while unpumped hidden windows were present: {e}"
+            );
+        }
     }
 }

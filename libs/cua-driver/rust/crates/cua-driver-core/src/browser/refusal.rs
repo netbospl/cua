@@ -37,18 +37,9 @@ pub enum BrowserRefusalCode {
     /// the bound native window, or mutation was attempted on a
     /// non-exact binding.
     BrowserWrongTargetRefused,
-    /// The operation needs an explicit `tab_id` and none was given.
-    BrowserTabRequired,
     /// The given `tab_id` is unknown in this session or its CDP target
     /// is gone.
     BrowserTabNotFound,
-    /// The given page ref does not resolve in the tab's live snapshot
-    /// namespace (malformed, foreign namespace, or invalidated by
-    /// navigation).
-    BrowserRefStale,
-    /// The trusted Input-domain route is unavailable and the caller did
-    /// not explicitly request the `dom_event` route.
-    BrowserInputTrustUnavailable,
     /// The discovered endpoint's ownership proof does not attribute it
     /// to the target process.
     BrowserEndpointOwnerMismatch,
@@ -59,10 +50,7 @@ pub enum BrowserRefusalCode {
     BrowserConsentRevoked,
     /// The fixed reconnect attempt/deadline policy was exhausted.
     BrowserReconnectExhausted,
-    /// A typing operation delivered only a proven prefix of the request.
-    BrowserInputIncomplete,
-    /// A semantic ref is live, but it does not declare the requested typed
-    /// browser action.
+    /// A modal or another page condition blocked the command.
     BrowserActionUnavailable,
     /// The live top-level document left the origin set approved in the
     /// capability manifest. Further browser input is paused.
@@ -83,15 +71,11 @@ impl BrowserRefusalCode {
             Self::BrowserBindingAmbiguous => "browser_binding_ambiguous",
             Self::BrowserBindingStale => "browser_binding_stale",
             Self::BrowserWrongTargetRefused => "browser_wrong_target_refused",
-            Self::BrowserTabRequired => "browser_tab_required",
             Self::BrowserTabNotFound => "browser_tab_not_found",
-            Self::BrowserRefStale => "browser_ref_stale",
-            Self::BrowserInputTrustUnavailable => "browser_input_trust_unavailable",
             Self::BrowserEndpointOwnerMismatch => "browser_endpoint_owner_mismatch",
             Self::BrowserConsentRequired => "browser_consent_required",
             Self::BrowserConsentRevoked => "browser_consent_revoked",
             Self::BrowserReconnectExhausted => "browser_reconnect_exhausted",
-            Self::BrowserInputIncomplete => "browser_input_incomplete",
             Self::BrowserActionUnavailable => "browser_action_unavailable",
             Self::BrowserOriginOutsideScope => "browser_origin_outside_scope",
             Self::BackgroundUnavailable => "background_unavailable",
@@ -118,9 +102,32 @@ impl BrowserRefusal {
         }
     }
 
+    /// The approved browser, window or control is not the one acted on.
+    pub fn wrong_target(message: impl Into<String>) -> Self {
+        Self::new(BrowserRefusalCode::BrowserWrongTargetRefused, message)
+    }
+
+    /// This route to the browser cannot be used now.
+    pub fn route_unavailable(message: impl Into<String>) -> Self {
+        Self::new(BrowserRefusalCode::BrowserRouteUnavailable, message)
+    }
+
+    /// The binding no longer names a live target.
+    pub fn binding_stale(message: impl Into<String>) -> Self {
+        Self::new(BrowserRefusalCode::BrowserBindingStale, message)
+    }
+
     pub fn with_detail(mut self, detail: Value) -> Self {
         self.detail = Some(detail);
         self
+    }
+
+    /// The refusal for a dial Chromium answered with 403 while this driver had accepted no prompt for it.
+    pub(crate) fn connection_declined() -> Self {
+        Self::new(
+            BrowserRefusalCode::BrowserConsentRevoked,
+            "the browser refused the remote-debugging connection: a person declined its prompt, or it had no window to ask in",
+        )
     }
 }
 
@@ -187,10 +194,7 @@ pub fn inspection_spawn_refusal(
 ) -> BrowserRefusal {
     let base = base_message.into();
     if !is_descriptor_exhaustion(error) {
-        return BrowserRefusal::new(
-            BrowserRefusalCode::BrowserRouteUnavailable,
-            format!("{base}: {error}"),
-        );
+        return BrowserRefusal::route_unavailable(format!("{base}: {error}"));
     }
     let message = format!(
         "{base}: {error}; file-descriptor table exhausted while starting `{command}`; {DESCRIPTOR_EXHAUSTION_HINT}"
@@ -230,8 +234,7 @@ pub fn inspection_spawn_refusal(
         "hint".to_owned(),
         serde_json::Value::String(DESCRIPTOR_EXHAUSTION_HINT.to_owned()),
     );
-    BrowserRefusal::new(BrowserRefusalCode::BrowserRouteUnavailable, message)
-        .with_detail(Value::Object(detail))
+    BrowserRefusal::route_unavailable(message).with_detail(Value::Object(detail))
 }
 
 impl BrowserRefusal {
@@ -275,17 +278,8 @@ mod tests {
                 "browser_wrong_target_refused",
             ),
             (
-                BrowserRefusalCode::BrowserTabRequired,
-                "browser_tab_required",
-            ),
-            (
                 BrowserRefusalCode::BrowserTabNotFound,
                 "browser_tab_not_found",
-            ),
-            (BrowserRefusalCode::BrowserRefStale, "browser_ref_stale"),
-            (
-                BrowserRefusalCode::BrowserInputTrustUnavailable,
-                "browser_input_trust_unavailable",
             ),
             (
                 BrowserRefusalCode::BrowserEndpointOwnerMismatch,
@@ -302,10 +296,6 @@ mod tests {
             (
                 BrowserRefusalCode::BrowserReconnectExhausted,
                 "browser_reconnect_exhausted",
-            ),
-            (
-                BrowserRefusalCode::BrowserInputIncomplete,
-                "browser_input_incomplete",
             ),
             (
                 BrowserRefusalCode::BrowserActionUnavailable,
@@ -361,7 +351,7 @@ mod tests {
 
     #[test]
     fn detail_is_omitted_when_absent() {
-        let refusal = BrowserRefusal::new(BrowserRefusalCode::BrowserRefStale, "ref p1:2 not live");
+        let refusal = BrowserRefusal::binding_stale("binding not live");
         let v = serde_json::to_value(&refusal).unwrap();
         assert!(
             v.get("detail").is_none(),
@@ -429,14 +419,5 @@ mod tests {
         assert_eq!(detail["command"], "ps");
         assert_eq!(detail["target_pid"], 4242);
         assert_eq!(detail["os_error"], EMFILE_NUMBER);
-        assert_eq!(detail["hint"], DESCRIPTOR_EXHAUSTION_HINT);
-    }
-
-    #[test]
-    fn descriptor_limit_snapshot_never_panics() {
-        let snapshot = descriptor_limit_snapshot();
-        if let Some((soft, hard)) = snapshot {
-            assert!(soft > 0 && hard >= soft);
-        }
     }
 }

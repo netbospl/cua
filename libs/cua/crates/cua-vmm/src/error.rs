@@ -57,6 +57,25 @@ pub enum VmmError {
     #[error("invalid request: {0}")]
     Invalid(String),
 
+    /// The backend refused the request's arguments (Lume's own check of a
+    /// pull's arguments): unlike [`VmmError::Invalid`], it fails the same
+    /// way on every host, so no other machine is tried.
+    #[error("{0}")]
+    Refused(String),
+
+    /// Lume pulls by tag, and `tag` named `got` at the pull, not `want`,
+    /// the digest the base is named for. Whether that is the caller's to
+    /// fix depends on where `want` came from: a digest the user pinned is
+    /// refused, one the create resolved moments earlier is a race a retry
+    /// wins. `note` says what became of the pulled base.
+    #[error("{tag} named {got} when Lume pulled it, not {want}{note}")]
+    DigestMoved {
+        tag: String,
+        want: String,
+        got: String,
+        note: String,
+    },
+
     /// The instance did not become ready (running + probes) in time.
     #[error("sandbox '{name}' was not ready after {secs}s: {detail}")]
     Timeout {
@@ -187,6 +206,20 @@ impl VmmError {
 
     pub fn other(msg: impl Into<String>) -> Self {
         Self::Other(msg.into())
+    }
+
+    /// Replaces the reported wait duration on a [`Self::Timeout`] so a phase
+    /// handed only the remaining slice of a shared budget still reports the
+    /// full budget when it expires.
+    pub(crate) fn with_timeout(self, timeout: std::time::Duration) -> Self {
+        match self {
+            Self::Timeout { name, detail, .. } => Self::Timeout {
+                name,
+                secs: timeout.as_secs(),
+                detail,
+            },
+            other => other,
+        }
     }
 }
 

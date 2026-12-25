@@ -10,6 +10,7 @@ import {
   canPower,
   countedSpaces,
   createError,
+  createLine,
   isUnsharedDesktop,
   listedSpaces,
   machineName,
@@ -66,6 +67,17 @@ describe("a failed create", () => {
     // A stopped Space has no create error.
     expect(createError(SPACES[0]!)).toBeNull();
     expect(spaceState(space("pending:x", "provisioning", 1, { progress: progress() }))).toBe("creating");
+  });
+});
+
+// Regression (first run): the Making row showed "201 of 456 MB", then "0.9 of 1.2 GB" with nothing to say a second
+// download (the image, after the Linux runtime) had started.
+describe("createLine", () => {
+  it("names the step before its bytes, so a second download reads as a new step", () => {
+    expect(createLine({ label: "Setting up Linux runtime…", transfer: "201 of 456 MB · 57 MB/s" })).toBe("Setting up Linux runtime… · 201 of 456 MB · 57 MB/s");
+    expect(createLine({ label: "Downloading the image…", transfer: "0.9 of 1.2 GB" })).toBe("Downloading the image… · 0.9 of 1.2 GB");
+    expect(createLine({ label: "Booting Linux…" })).toBe("Booting Linux…");
+    expect(createLine(undefined)).toBeNull();
   });
 });
 
@@ -152,6 +164,17 @@ describe("isMachineDesktop / realSpaces", () => {
       "local:qa-gui-linux-local",
       "pending:1",
     ]);
+  });
+
+  it("treats direct hosts advertising host_spaces as machines, not ordinary Spaces", () => {
+    const sdk = (features: string[]): Space["sdk"] => ({ features, spacesdVersion: "0.17.2", reachable: true });
+    const rows: Space[] = [
+      space("direct:10.0.0.5:3211", "running", 1, { provider: "direct", name: "example-linux-host", sdk: sdk(["host_spaces"]) }),
+      space("direct:10.0.0.6:3211", "running", 1, { provider: "direct", name: "plain-box", sdk: sdk(["desktop_stream"]) }),
+      space("direct:10.0.0.5:41000", "running", 1, { provider: "direct", host: "direct:10.0.0.5:3211", sdk: sdk(["host_spaces"]) }),
+    ];
+    expect(rows.filter(isMachineDesktop).map((s) => s.id)).toEqual(["direct:10.0.0.5:3211"]);
+    expect(realSpaces(rows).map((s) => s.id)).toEqual(["direct:10.0.0.6:3211", "direct:10.0.0.5:41000"]);
   });
 });
 

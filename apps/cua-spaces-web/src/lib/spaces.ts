@@ -50,8 +50,13 @@ export function spaceState(space: Pick<Space, "status" | "power"> & { progress?:
  * host above it). These belong on Machines; the Spaces grid, its count and
  * the command palette leave them out.
  */
-export function isMachineDesktop(space: Pick<Space, "id" | "status" | "provider" | "host">): boolean {
+export function isMachineDesktop(
+  space: Pick<Space, "id" | "status" | "provider" | "host"> & { sdk?: Pick<NonNullable<Space["sdk"]>, "features"> | null },
+): boolean {
   if (space.status === "local" || space.id === "this-mac") return true;
+  if (space.provider === "direct" && !space.host && space.id.startsWith("direct:") && space.id.length > "direct:".length) {
+    return space.sdk?.features.includes("host_spaces") === true;
+  }
   if (space.provider !== "relay" || space.host || !space.id.startsWith("relay:")) return false;
   const own = space.id.slice("relay:".length);
   return own.length > 0 && !own.includes("/") && !own.startsWith("space-");
@@ -177,6 +182,12 @@ export function macosLimitText(
 /** Why a create failed, in the core's words; null for any other Space. */
 export function createError(space: Pick<Space, "status" | "progress">): string | null {
   return space.status === "suspended" ? (space.progress?.error ?? null) : null;
+}
+
+/** A create's one line: its step, then its bytes. A first Linux create downloads the runtime and then the image,
+ * two totals, so the bytes alone read as one total that jumps. */
+export function createLine(progress: Pick<NonNullable<Space["progress"]>, "label" | "transfer"> | undefined): string | null {
+  return [progress?.label, progress?.transfer].filter(Boolean).join(" \u00b7 ") || null;
 }
 
 /** 0..1 while a Space is being created. */

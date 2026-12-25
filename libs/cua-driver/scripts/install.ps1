@@ -45,6 +45,14 @@
 #   $env:CUA_DRIVER_RS_HOME          override the package home
 #                                    (default %USERPROFILE%\.cua-driver)
 #   $env:CUA_DRIVER_RS_REQUIRE_SIGNATURE=1  same as -RequireSignature
+#   $env:CUA_DRIVER_RS_DOWNLOAD_BASE_URL download release assets from
+#                                    <url>/<tag>/<asset> instead of
+#                                    https://github.com/trycua/cua/releases/download,
+#                                    for a mirror closer to you when GitHub
+#                                    is slow or unreachable. The mirror must
+#                                    serve SHA256SUMS and the Sigstore bundles
+#                                    too; the usual checksum, Sigstore and
+#                                    Authenticode checks still apply.
 #   $env:CUA_DRIVER_RS_KEEP_VERSIONS keep the N most recent per-version
 #                                    release dirs after install; older ones
 #                                    are deleted (default 5; set 0 to
@@ -147,6 +155,11 @@ if ($PSVersionTable.PSEdition -eq 'Desktop') {
 }
 
 $Repo       = "trycua/cua"
+$ReleaseDownloadBase = if ($env:CUA_DRIVER_RS_DOWNLOAD_BASE_URL) {
+    $env:CUA_DRIVER_RS_DOWNLOAD_BASE_URL.TrimEnd('/')
+} else {
+    "https://github.com/$Repo/releases/download"
+}
 $TagPrefix  = "cua-driver-rs-v"
 $NightlyTagPrefix = "nightly-cua-driver-rs-v"
 $BinaryName = "cua-driver.exe"
@@ -163,7 +176,7 @@ $ThemeBinaryName = "cua-cursor-theme.exe"
 # where the baked line hasn't been updated yet.
 #
 # ~~~ BAKED_VERSION: auto-updated after release publication — do not edit ~~~
-$Script:CuaDriverRsBakedVersion = "0.49.7" # published-installer-version
+$Script:CuaDriverRsBakedVersion = "0.86.0" # published-installer-version
 # ~~~ END_BAKED_VERSION ~~~
 #
 # Withdrawn releases (for example, a release published without valid
@@ -665,9 +678,11 @@ function Get-JunctionTarget([string]$linkPath) {
     }
 }
 
-# Ensure a junction at $linkPath points at $targetPath. Refuses to clobber
-# an existing non-junction directory at $linkPath — the user may have
-# legitimate files there and we don't want to surprise them.
+# Ensure a junction at $linkPath points at $targetPath. An empty directory
+# there (for example one made by hand before setting
+# CUA_DRIVER_RS_INSTALL_DIR) is replaced. Refuses to clobber anything else
+# at $linkPath — the user may have legitimate files there and we don't want
+# to surprise them.
 #
 # Retarget is in-place and atomic: DeviceIoControl(FSCTL_SET_REPARSE_POINT)
 # on an existing reparse point overwrites the reparse-data buffer in a
@@ -676,7 +691,21 @@ function Get-JunctionTarget([string]$linkPath) {
 # reparse points (CreateSymbolicLink + MoveFileEx-replace-existing only
 # works for files, not directories). For the initial-create case the path
 # is the same: Directory.CreateDirectory followed by SET_REPARSE_POINT.
+function Test-IsEmptyDirectory([string]$path) {
+    if (-not (Test-Path -LiteralPath $path -PathType Container)) { return $false }
+    try {
+        $entries = [System.IO.Directory]::EnumerateFileSystemEntries($path).GetEnumerator()
+        try { return -not $entries.MoveNext() } finally { $entries.Dispose() }
+    } catch {
+        return $false
+    }
+}
+
 function Ensure-Junction([string]$linkPath, [string]$targetPath) {
+    # PowerShell's location and .NET's working directory can differ, so make
+    # both absolute before the Test-Path checks and the .NET calls below.
+    $linkPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($linkPath)
+    $targetPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($targetPath)
     if (Test-Path -LiteralPath $linkPath) {
         if (Test-IsJunction $linkPath) {
             $existingTarget = Get-JunctionTarget $linkPath
@@ -688,8 +717,15 @@ function Ensure-Junction([string]$linkPath, [string]$targetPath) {
             # Remove-Item first — that would open a window where PATH
             # consumers see the junction as missing.
         }
+        elseif (Test-IsEmptyDirectory $linkPath) {
+            # Only an empty directory: Delete($path, $false) refuses one
+            # that gained an entry since the check.
+            [System.IO.Directory]::Delete($linkPath, $false)
+            Write-Step "replaced empty directory $linkPath with a junction"
+        }
         else {
-            Write-ErrorStep "found existing non-junction directory at $linkPath; refusing to replace"
+            $kind = if (Test-Path -LiteralPath $linkPath -PathType Container) { "a directory that is not empty" } else { "a file" }
+            Write-ErrorStep "cannot create the junction ${linkPath}: $kind is already there; refusing to replace it"
             Write-ErrorStep "  Move or remove $linkPath manually, then re-run the installer."
             Write-ErrorStep "  (The installer needs to put a directory junction there so future"
             Write-ErrorStep "   upgrades retarget the junction instead of overwriting your files.)"
@@ -1255,6 +1291,20 @@ function Resolve-Version {
     return $v
 }
 
+# The stable pin can trail the newest release, or be rolled back on purpose, so
+# an unpinned install may replace a newer driver. Allow it, but say so.
+function Write-DowngradeNotice([string]$installedBinary, [string]$version) {
+    if ($Script:CuaDriverRsSelectedChannel -ne 'stable' -or
+        $Script:CuaDriverRsVersionSource -notin @('baked', 'api') -or
+        -not (Test-Path -LiteralPath $installedBinary)) { return }
+    try { $reported = (& $installedBinary --version 2>$null | Out-String).Trim() } catch { return }
+    if ($reported -notmatch '^cua-driver (\d+\.\d+\.\d+)$') { return }
+    $installed = $Matches[1]
+    if ([version]$installed -le [version]$version -or (Test-WithdrawnVersion $installed)) { return }
+    Write-WarningStep "replacing cua-driver $installed with $version, the current stable release, which is older"
+    Write-WarningStep "  to go back to ${installed}: `$env:CUA_DRIVER_RS_VERSION='$installed'; irm https://cua.ai/driver/install.ps1 | iex"
+}
+
 # ---------- Download + extract --------------------------------------------
 
 function Get-HttpStatusCode($exception) {
@@ -1280,15 +1330,22 @@ function Test-TransientDownloadFailure($statusCode) {
     # A missing status means the request failed below HTTP (DNS, connect,
     # timeout, TLS, etc.). Retry those plus standard transient HTTP statuses.
     if ($null -eq $statusCode) { return $true }
-    return ($statusCode -eq 408 -or $statusCode -eq 429 -or $statusCode -ge 500)
+    # Definite client errors (400, 401, 403, 410, ...) are final. Everything
+    # else is retried: 408, 425, 429, 5xx and non-standard codes (618 seen).
+    if ($statusCode -ge 400 -and $statusCode -lt 500) {
+        return ($statusCode -eq 408 -or $statusCode -eq 425 -or $statusCode -eq 429)
+    }
+    return $true
 }
 
-function Get-ReleaseZip([string]$version, [string]$archLabel, [string]$destDir) {
+function Get-ReleaseZip([string]$version, [string]$archLabel, [string]$destDir, [string]$zipName = "") {
     # Returns a structured result so a confirmed missing asset (HTTP 404) is
     # never confused with a transient network, server, or authentication
-    # failure. Only the former may activate baked-version fallback.
-    $zipName = "cua-driver-rs-$version-$archLabel.zip"
-    $url     = "https://github.com/$Repo/releases/download/$Script:CuaDriverRsReleaseTag/$zipName"
+    # failure. Only the former may activate fallback.
+    if ([string]::IsNullOrWhiteSpace($zipName)) {
+        $zipName = "cua-driver-rs-$version-$archLabel.zip"
+    }
+    $url     = "$ReleaseDownloadBase/$Script:CuaDriverRsReleaseTag/$zipName"
     $zipPath = Join-Path $destDir $zipName
     $maxAttempts = $Script:ReleaseRetryDelays.Count + 1
 
@@ -1341,7 +1398,7 @@ function Get-BaseVersion([string]$version) {
 
 function Get-ReleaseFile([string]$name, [string]$destPath) {
     # Returns $true when fetched, $false on HTTP 404; exits on anything else.
-    $url = "https://github.com/$Repo/releases/download/$Script:CuaDriverRsReleaseTag/$name"
+    $url = "$ReleaseDownloadBase/$Script:CuaDriverRsReleaseTag/$name"
     $maxAttempts = $Script:ReleaseRetryDelays.Count + 1
     for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
         try {
@@ -1478,13 +1535,26 @@ function Assert-StagedAuthenticode([string]$stageDir, [string]$version) {
     Write-Step "verified the Authenticode signatures of the staged executables"
 }
 
+function Get-PreferredReleaseZip([string]$version, [string]$archLabel, [string]$destDir) {
+    # Prefer the slim CLI zip (omits SDK DLL/Node addon/ABI header). Fall back
+    # to the legacy zip ONLY on confirmed HTTP 404 (historical releases).
+    $cliZip = "cua-driver-rs-$version-$archLabel-cli.zip"
+    $download = Get-ReleaseZip $version $archLabel $destDir $cliZip
+    if (-not $download.Missing -or $download.ErrorMessage) {
+        return $download
+    }
+    $legacyZip = "cua-driver-rs-$version-$archLabel.zip"
+    Write-Step "slim archive unavailable (HTTP 404); falling back to $legacyZip"
+    return Get-ReleaseZip $version $archLabel $destDir $legacyZip
+}
+
 function Get-ReleaseAsset([string]$version, [string]$archLabel, [string]$destDir) {
     # Returns @{ StageDir; Version }. Version can differ from the requested one
     # when a baked version had no downloadable asset and the API named a
     # different published release — so callers must re-read it rather than
     # assuming the version they passed in is what landed on disk.
     $resolvedVersion = $version
-    $download = Get-ReleaseZip $resolvedVersion $archLabel $destDir
+    $download = Get-PreferredReleaseZip $resolvedVersion $archLabel $destDir
     $missingDetail = $null
 
     if ($download.ErrorMessage) {
@@ -1515,7 +1585,7 @@ function Get-ReleaseAsset([string]$version, [string]$archLabel, [string]$destDir
             Write-WarningStep "temporary fallback: baked release $TagPrefix$resolvedVersion is missing its $archLabel asset (HTTP 404); installing latest published release $TagPrefix$apiVersion instead"
             $resolvedVersion = $apiVersion
             $Script:CuaDriverRsReleaseTag = "$TagPrefix$resolvedVersion"
-            $download = Get-ReleaseZip $resolvedVersion $archLabel $destDir
+            $download = Get-PreferredReleaseZip $resolvedVersion $archLabel $destDir
             if ($download.ErrorMessage) {
                 if (Test-TransientDownloadFailure $download.StatusCode) {
                     Write-ErrorStep "fallback download failed after $($download.Attempts) attempts for $TagPrefix$resolvedVersion ($archLabel): $($download.ErrorMessage)"
@@ -1552,9 +1622,10 @@ function Get-ReleaseAsset([string]$version, [string]$archLabel, [string]$destDir
     }
     Expand-Archive -LiteralPath $zipPath -DestinationPath $extractDir -Force
 
-    # Directory zip from the CD workflow expands to
-    # cua-driver-rs-<v>-<arch>\cua-driver.exe (+ LICENSE, THIRD_PARTY_NOTICES.md).
-    $stage = "cua-driver-rs-$version-$archLabel"
+    # Directory zip from the CD workflow expands to either
+    # cua-driver-rs-<v>-<arch>-cli\ (slim CLI zip) or
+    # cua-driver-rs-<v>-<arch>\ (legacy zip).
+    $stage = [System.IO.Path]::GetFileNameWithoutExtension($zipName)
     $stageDir = Join-Path $extractDir $stage
     if (-not (Test-Path -LiteralPath (Join-Path $stageDir $BinaryName))) {
         Write-ErrorStep "expected $BinaryName inside $zipName but didn't find it"
@@ -1753,6 +1824,8 @@ if (-not $skipDownload) {
     }
 }
 
+Write-DowngradeNotice (Join-Path $VisibleBinDir $BinaryName) $version
+
 # Persist the bounded installer channel before the new junction target becomes
 # visible. If a user command wins the lifecycle lock before the detached hook,
 # the runtime reads this hint and preserves installer attribution. It removes
@@ -1921,6 +1994,17 @@ function Add-UserPathEntry([string]$dir) {
     }
 }
 
+# The cua-driver that a shell finds before the one in $dir, such as a Python
+# package's copy in an active conda environment. Call before editing PATH: the
+# installer appends to the User PATH, so whatever resolves now still wins later.
+function Get-ShadowingDriver([string]$dir) {
+    $first = Get-Command cua-driver -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    if (-not $first) { return $null }
+    if ((Split-Path -Parent $first.Source).TrimEnd('\') -ieq $dir.TrimEnd('\')) { return $null }
+    return $first.Source
+}
+
 function Write-ManualPathInstructions([string]$dir) {
     Write-Host "$dir is not on your user PATH yet." -ForegroundColor Yellow
     Write-Host "Add it for future shells with:" -ForegroundColor Yellow
@@ -1936,10 +2020,13 @@ function Write-ManualPathInstructions([string]$dir) {
 Write-Host ""
 Write-Host "cua-driver-rs $version installed."
 Write-Host ""
+$shadowingDriver = Get-ShadowingDriver $VisibleBinDir
 $onPath = Test-OnUserPath $VisibleBinDir
 if ($onPath) {
-    Write-Host "$VisibleBinDir is on your user PATH -- cua-driver should resolve in any new shell."
-    Write-Host ""
+    if (-not $shadowingDriver) {
+        Write-Host "$VisibleBinDir is on your user PATH -- cua-driver should resolve in any new shell."
+        Write-Host ""
+    }
 }
 elseif ($NoPathUpdate) {
     Write-Host "Skipping PATH update (-NoPathUpdate set)." -ForegroundColor Yellow
@@ -1957,6 +2044,12 @@ else {
         Write-WarningStep "could not auto-update User PATH: $($_.Exception.Message)"
         Write-ManualPathInstructions $VisibleBinDir
     }
+}
+if ($shadowingDriver) {
+    Write-WarningStep "another cua-driver comes first on your PATH: $shadowingDriver"
+    Write-WarningStep "  'cua-driver' still runs that copy, which this install did not change. Update or remove it"
+    Write-WarningStep "  (a Python package: python -m pip uninstall cua-driver), or run $(Join-Path $VisibleBinDir $BinaryName)"
+    Write-Host ""
 }
 
 # Kill any cua-driver / cua-driver-uia process still running off the

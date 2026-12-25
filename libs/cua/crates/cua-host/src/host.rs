@@ -216,8 +216,15 @@ pub struct RemovalAccount<'a> {
 pub struct SetupOptions {
     /// Relay or direct.
     pub mode: HostMode,
-    /// Display name (default: the host name).
+    /// Display name for this computer (default: this computer's name, or its
+    /// current name when already set up). Changing an existing host's display
+    /// name requires `allow_rename` to be true.
     pub name: Option<String>,
+    /// Allow `name` to rename this computer when it is already set up with a
+    /// different display name (`cua host setup --rename`). Default off, so
+    /// running setup on the wrong computer with another host's name fails
+    /// instead of renaming it.
+    pub allow_rename: bool,
     /// Accounts (ids or emails) allowed besides the owner (relay mode).
     pub allow: Vec<String>,
     /// The driver binary; else `CUA_SPACESD_BIN`, a bundled one, or the
@@ -303,6 +310,7 @@ impl SetupOptions {
         Self {
             mode: HostMode::Relay { url: url.into() },
             name: None,
+            allow_rename: false,
             allow: vec![],
             driver_bin: None,
             runner: RunnerKind::Auto,
@@ -333,6 +341,7 @@ impl SetupOptions {
         Self {
             mode: HostMode::Direct { listen },
             name: None,
+            allow_rename: false,
             allow: vec![],
             driver_bin: None,
             runner: RunnerKind::Auto,
@@ -1140,7 +1149,7 @@ pub(crate) fn hostname() -> String {
     {
         return v.trim().to_string();
     }
-    std::process::Command::new("hostname")
+    service::no_window(&mut std::process::Command::new("hostname"))
         .output()
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
@@ -1273,6 +1282,8 @@ pub struct Host {
     /// The old LaunchAgent (tests; else [`service::Launchd`]).
     legacy: Option<Arc<dyn LegacyService>>,
     verify: VerifyTiming,
+    /// Optional `(start_wait, settle)` override for `confirm_running` (tests).
+    confirm_timing: Option<(std::time::Duration, std::time::Duration)>,
     /// Whether setup waits for the relay to report this machine online
     /// (`None`: yes, except under the test runner).
     online_check: Option<bool>,
@@ -1297,6 +1308,7 @@ impl Host {
             helper: None,
             legacy: None,
             verify: VerifyTiming::default(),
+            confirm_timing: None,
             online_check: None,
         }
     }
@@ -1326,6 +1338,16 @@ impl Host {
     /// How long a moved host service has to prove itself (tests).
     pub fn with_verify_timing(mut self, timing: VerifyTiming) -> Self {
         self.verify = timing;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_confirm_timing(
+        mut self,
+        start_wait: std::time::Duration,
+        settle: std::time::Duration,
+    ) -> Self {
+        self.confirm_timing = Some((start_wait, settle));
         self
     }
 
@@ -1594,12 +1616,95 @@ impl Host {
             .map_err(|e| (stage, e))
     }
 
+    /// [`Self::setup_steps`], undone when it fails on a machine that was
+    /// not set up before: a setup that registered with the relay (and then
+    /// wrote the machine token, the policy, the config or the service) and
+    /// failed would otherwise leave a computer the relay lists, offline,
+    /// while `host status` says it is not set up. The registration is
+    /// deleted (or queued, when the relay cannot be told now, for
+    /// [`Self::status`] and the next setup to retry) and the files it wrote
+    /// go; the machine id stays, so the next setup registers the same
+    /// computer again. A machine that was set up before keeps what it has:
+    /// its configuration still describes it.
     async fn setup_inner(
         &self,
         opts: SetupOptions,
         tokens: &dyn AccountTokens,
         stage: &mut SetupStage,
     ) -> Result<HostStatus> {
+        let fresh = matches!(self.config(), Ok(None));
+        let device_session = opts.device_session.clone();
+        let mut progress = SetupProgress::default();
+        let result = self.setup_steps(opts, tokens, stage, &mut progress).await;
+        // Only a setup that registered: one that stopped before leaves the
+        // relay as it was, and files it did not write stay.
+        if result.is_err() && fresh && progress.registered.is_some() {
+            self.roll_back_setup(
+                progress,
+                &RemovalAccount {
+                    tokens,
+                    device_session,
+                },
+            )
+            .await;
+        }
+        result
+    }
+
+    /// Undoes what a failed first setup did ([`Self::setup_inner`]).
+    async fn roll_back_setup(&self, progress: SetupProgress, account: &RemovalAccount<'_>) {
+        if let Some(runner) = progress.service
+            && let Err(e) = self.manager(runner).uninstall()
+        {
+            tracing::warn!("could not remove the host service of the failed setup: {e}");
+        }
+        if let Some(mut reg) = progress.registered
+            && let Err(e) = reg.try_delete(Some(account)).await
+        {
+            tracing::warn!(
+                machine = %reg.machine_id,
+                "could not take the failed setup off the relay; retried later: {e}"
+            );
+            reg.last_error = Some(e.to_string());
+            if let Err(e) = self.add_pending_removals(&[reg]) {
+                tracing::warn!("could not save the pending relay removal: {e}");
+            }
+        }
+        for path in [
+            self.paths.config(),
+            self.paths.policy(),
+            self.paths.machine_token(),
+            self.paths.relay_jwks(),
+        ] {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// Refuses an explicit `requested` display name that differs from this
+    /// computer's stored host name when `allow_rename` is false.
+    ///
+    /// Runs before sign-in, pairing-code redemption, driver download or
+    /// service changes, so passing another host's `--name` on an already
+    /// configured computer stops without modifying anything.
+    pub fn check_rename(&self, requested: Option<&str>, allow_rename: bool) -> Result<()> {
+        let existing = self.config()?;
+        check_rename_against(existing.as_ref(), requested, allow_rename)
+    }
+
+    async fn setup_steps(
+        &self,
+        opts: SetupOptions,
+        tokens: &dyn AccountTokens,
+        stage: &mut SetupStage,
+        progress: &mut SetupProgress,
+    ) -> Result<HostStatus> {
+        let existing = self.config()?;
+        let requested_name = opts
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty());
+        check_rename_against(existing.as_ref(), requested_name, opts.allow_rename)?;
         let runner = match (&self.manager, opts.runner) {
             (_, RunnerKind::Auto) if self.helper.is_some() => RunnerKind::AppHelper,
             (Some(m), _) => m.kind(),
@@ -1622,10 +1727,14 @@ impl Host {
             ),
             _ => None,
         };
-        let name = opts
-            .name
-            .clone()
-            .filter(|n| !n.trim().is_empty())
+        let name = requested_name
+            .map(str::to_string)
+            .or_else(|| {
+                existing
+                    .as_ref()
+                    .map(|c| c.name.trim().to_string())
+                    .filter(|n| !n.is_empty())
+            })
             .unwrap_or_else(friendly_name);
         let provide_spaces = self.resolve_provide_spaces(&opts);
         if !opts.share_desktop && !provide_spaces {
@@ -1676,9 +1785,22 @@ impl Host {
             cua_home: setup_env("CUA_HOME"),
             ..Default::default()
         };
-        if opts.download_first && helper_launcher.is_none() {
+        // A driver already on this machine (`--driver-bin`, CUA_SPACESD_BIN,
+        // one beside the CLI) has its shared libraries checked before the
+        // relay is asked: a binary that cannot start would register a
+        // computer that never comes online. A downloaded one is checked
+        // once it is installed (and a first setup it fails is rolled back).
+        if helper_launcher.is_none()
+            && let Ok(driver::DriverSource::Local(local)) =
+                driver::locate(opts.driver_bin.as_deref())
+        {
+            check_libraries(&local)?;
+        }
+        let download_first = opts.download_first && helper_launcher.is_none();
+        if download_first {
             *stage = SetupStage::Download;
             install_driver(opts.driver_bin.as_deref(), &config.driver_bin).await?;
+            check_libraries(&config.driver_bin)?;
         }
         match &opts.mode {
             HostMode::Relay { url } => {
@@ -1707,6 +1829,11 @@ impl Host {
                         },
                     )
                     .await?;
+                progress.registered = Some(PendingRemoval::new(
+                    relay.base(),
+                    &reg.machine.id,
+                    reg.machine_token.clone(),
+                ));
                 write_secret(&self.paths.machine_token(), &reg.machine_token)?;
                 if reg.jwks.is_null() {
                     let _ = std::fs::remove_file(self.paths.relay_jwks());
@@ -1797,15 +1924,10 @@ impl Host {
                 }
             }
         }
-        if !opts.download_first && helper_launcher.is_none() {
+        if !download_first && helper_launcher.is_none() {
             *stage = SetupStage::Download;
             install_driver(opts.driver_bin.as_deref(), &config.driver_bin).await?;
-        }
-        // Before a service is installed to restart it forever: a binary
-        // whose shared libraries are missing never starts.
-        let missing = missing_libraries(&config.driver_bin);
-        if !missing.is_empty() {
-            return Err(Error::Service(missing_libraries_message(&missing)));
+            check_libraries(&config.driver_bin)?;
         }
         *stage = SetupStage::Service;
         if runner == RunnerKind::AppHelper {
@@ -1822,11 +1944,8 @@ impl Host {
             .await?;
         write_json(&self.paths.config(), &config)?;
         manager.install(&self.service_spec(&config))?;
-        manager.start()?;
-        if let Err(e) = confirm_running(manager.as_ref(), &self.paths.log()).await {
-            let _ = manager.stop();
-            return Err(e);
-        }
+        progress.service = Some(runner);
+        start_and_confirm(manager.as_ref(), &self.paths.log(), self.confirm_timing).await?;
         // "Added" means online for the user's other devices (CUA-3513): a
         // service that runs but never reaches the relay is not added.
         let online_check = self.online_check.unwrap_or(manager.state().kind != "fake");
@@ -2239,7 +2358,7 @@ impl Host {
             let manager = self.manager_for_config(&config);
             manager.install(&self.service_spec(&config))?;
             if config.sharing {
-                manager.start()?;
+                start_and_confirm(manager.as_ref(), &self.paths.log(), self.confirm_timing).await?;
             }
         }
         if nothing && config.sharing {
@@ -2478,6 +2597,8 @@ impl Host {
         }
         match (&config.relay_url, &config.machine_id) {
             (Some(url), Some(id)) => {
+                let was_sharing = config.sharing;
+                let was_policy_sharing = self.policy()?.map(|p| p.sharing);
                 let token = read_secret(&self.paths.machine_token())?;
                 RelayClient::new(url)?.start_sharing(&token, id).await?;
                 self.set_policy_sharing(true)?;
@@ -2488,12 +2609,31 @@ impl Host {
                 // went down (a failed start) is started again here.
                 let manager = self.manager_for_config(&config);
                 if !manager.state().running {
-                    manager.install(&self.service_spec(&config))?;
-                    manager.start()?;
+                    let result = match manager.install(&self.service_spec(&config)) {
+                        Ok(()) => {
+                            start_and_confirm(
+                                manager.as_ref(),
+                                &self.paths.log(),
+                                self.confirm_timing,
+                            )
+                            .await
+                        }
+                        Err(e) => Err(e),
+                    };
+                    if let Err(e) = result {
+                        if was_policy_sharing == Some(false) {
+                            let _ = self.set_policy_sharing(false);
+                        }
+                        if !was_sharing && let Ok(relay) = RelayClient::new(url) {
+                            let _ = relay.stop_sharing(&token, id).await;
+                        }
+                        return Err(e);
+                    }
                 }
             }
             _ => {
-                self.manager_for_config(&config).start()?;
+                let manager = self.manager_for_config(&config);
+                start_and_confirm(manager.as_ref(), &self.paths.log(), self.confirm_timing).await?;
             }
         }
         config.sharing = true;
@@ -2570,10 +2710,13 @@ impl Host {
             RelayClient::new(url)?.stop_sharing(&token, id).await?;
         }
         let manager = self.manager_for_config(&config);
-        if let Err(e) = manager
-            .install(&self.service_spec(&config))
-            .and_then(|()| manager.start())
-        {
+        let started = match manager.install(&self.service_spec(&config)) {
+            Ok(()) => {
+                start_and_confirm(manager.as_ref(), &self.paths.log(), self.confirm_timing).await
+            }
+            Err(e) => Err(e),
+        };
+        if let Err(e) = started {
             // Still paused (and refusing clients), so the next sign-in
             // check tries again instead of finding a sharing host that is
             // not running.
@@ -3529,6 +3672,35 @@ impl Host {
     }
 }
 
+/// Refuses an explicit display name that differs from `existing`'s name unless
+/// `allow_rename` is true.
+fn check_rename_against(
+    existing: Option<&HostConfig>,
+    requested: Option<&str>,
+    allow_rename: bool,
+) -> Result<()> {
+    if allow_rename {
+        return Ok(());
+    }
+    let Some(requested) = requested.map(str::trim).filter(|n| !n.is_empty()) else {
+        return Ok(());
+    };
+    let Some(current) = existing.map(|c| c.name.trim()).filter(|n| !n.is_empty()) else {
+        return Ok(());
+    };
+    if current == requested {
+        return Ok(());
+    }
+    Err(Error::InvalidArgument(format!(
+        "refusing to rename this computer from {current:?} to {requested:?}: `--name` sets \
+         this computer's own Spaces display name (not a remote computer or Space). To set up \
+         another computer or bot host, run `{cli} host setup` on that machine instead (or name \
+         a new Space with `{cli} spaces create --name`). To rename this computer, pass `--rename` \
+         (for example `{cli} host setup --name {requested:?} --rename`) or use `{cli} spaces rename`.",
+        cli = crate::cli(),
+    )))
+}
+
 /// Renames `from` to `to`, copying across volumes.
 fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
     if let Some(dir) = to.parent() {
@@ -3592,16 +3764,65 @@ pub fn owned_by(policy: &HostPolicy, account: &str) -> bool {
             .is_some_and(|e| e.eq_ignore_ascii_case(account))
 }
 
-/// Shared libraries `bin` needs and the system lacks (Linux, via `ldd`);
-/// empty where that cannot be checked.
-fn missing_libraries(bin: &Path) -> Vec<String> {
+/// What a setup that fails has done so far ([`Host::setup_inner`] undoes
+/// it on a machine that was not set up before).
+#[derive(Default)]
+struct SetupProgress {
+    /// The relay registration, with its machine token.
+    registered: Option<PendingRemoval>,
+    /// The runner a service was installed with.
+    service: Option<RunnerKind>,
+}
+
+/// Before a service is installed to restart it forever (and, on Linux,
+/// before the relay is asked): a binary whose shared libraries are missing
+/// never starts, and one whose libraries could not be checked is not
+/// taken to be fine.
+fn check_libraries(bin: &Path) -> Result<()> {
     if !cfg!(target_os = "linux") {
-        return vec![];
+        return Ok(());
     }
-    match std::process::Command::new("ldd").arg(bin).output() {
-        Ok(o) => parse_missing_libraries(&String::from_utf8_lossy(&o.stdout)),
-        Err(_) => vec![],
+    let missing = ldd_missing_libraries(bin, std::process::Command::new("ldd").arg(bin).output())?;
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::Service(missing_libraries_message(&missing)))
     }
+}
+
+/// Shared libraries `bin` needs and the system lacks, from what `ldd bin`
+/// did (`output`). An `ldd` that could not run, or failed for any reason
+/// but `bin` being a static (or script) executable, is an error, never "no
+/// missing libraries".
+fn ldd_missing_libraries(
+    bin: &Path,
+    output: std::io::Result<std::process::Output>,
+) -> Result<Vec<String>> {
+    let o = output.map_err(|e| {
+        Error::Service(format!(
+            "could not check the shared libraries cua-spacesd needs: `ldd` did not run ({e}). \
+             Install it (on Debian or Ubuntu: sudo apt install libc-bin) and run `{} host setup` again.",
+            crate::cli()
+        ))
+    })?;
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    let missing = parse_missing_libraries(&stdout);
+    if !missing.is_empty()
+        || o.status.success()
+        || stdout.contains("not a dynamic executable")
+        || stderr.contains("not a dynamic executable")
+    {
+        return Ok(missing);
+    }
+    let why = [stderr.trim(), stdout.trim()]
+        .into_iter()
+        .find(|s| !s.is_empty())
+        .map_or_else(|| o.status.to_string(), str::to_string);
+    Err(Error::Service(format!(
+        "could not check the shared libraries cua-spacesd needs: `ldd {}` failed: {why}",
+        bin.display()
+    )))
 }
 
 /// The `name => not found` lines of `ldd` output.
@@ -3630,11 +3851,30 @@ fn missing_libraries_message(missing: &[String]) -> String {
     )
 }
 
+/// Starts `manager` and confirms it stays running, stopping any partially
+/// started service if confirmation fails.
+async fn start_and_confirm(
+    manager: &dyn crate::service::ServiceManager,
+    log: &Path,
+    timing: Option<(std::time::Duration, std::time::Duration)>,
+) -> Result<()> {
+    manager.start()?;
+    if let Err(e) = confirm_running(manager, log, timing).await {
+        let _ = manager.stop();
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// After starting the service: it must still be running a few seconds
 /// later (a service that exits at once is restarted by its runner and looks
 /// "activating"), or setup fails with the reason instead of reporting
 /// success.
-async fn confirm_running(manager: &dyn crate::service::ServiceManager, log: &Path) -> Result<()> {
+async fn confirm_running(
+    manager: &dyn crate::service::ServiceManager,
+    log: &Path,
+    timing: Option<(std::time::Duration, std::time::Duration)>,
+) -> Result<()> {
     if manager.state().kind == "fake" {
         return Ok(());
     }
@@ -3648,7 +3888,12 @@ async fn confirm_running(manager: &dyn crate::service::ServiceManager, log: &Pat
     // appear (Windows scans a new executable on its first run), so a check
     // a second after the start found no process and reported a host that
     // then ran (CUA-3513).
-    let start_wait = std::time::Duration::from_millis(ms("CUA_HOST_START_WAIT_MS", 20_000));
+    let (start_wait, settle_dur) = timing.unwrap_or_else(|| {
+        (
+            std::time::Duration::from_millis(ms("CUA_HOST_START_WAIT_MS", 20_000)),
+            std::time::Duration::from_millis(ms("CUA_HOST_START_SETTLE_MS", 4000)),
+        )
+    });
     let started = std::time::Instant::now();
     while !manager.state().running {
         if started.elapsed() >= start_wait {
@@ -3664,8 +3909,7 @@ async fn confirm_running(manager: &dyn crate::service::ServiceManager, log: &Pat
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
     // Then it must stay up.
-    let settle = ms("CUA_HOST_START_SETTLE_MS", 4000);
-    let step = std::time::Duration::from_millis((settle / 3).max(1));
+    let step = (settle_dur / 3).max(std::time::Duration::from_millis(1));
     for _ in 0..3 {
         tokio::time::sleep(step).await;
         let st = manager.state();
@@ -3733,6 +3977,55 @@ mod tests {
         let m = super::missing_libraries_message(&["libXi.so.6".into()]);
         assert!(m.contains("libXi.so.6") && m.contains("apt install"));
         assert!(super::parse_missing_libraries("\tlibc.so.6 => /lib/libc.so.6\n").is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_ldd_that_cannot_check_is_an_error_not_no_missing_libraries() {
+        use std::os::unix::process::ExitStatusExt;
+        let bin = std::path::Path::new("/opt/cua-spacesd");
+        let out = |code: i32, stdout: &str, stderr: &str| {
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(code << 8),
+                stdout: stdout.as_bytes().to_vec(),
+                stderr: stderr.as_bytes().to_vec(),
+            })
+        };
+        // No ldd at all.
+        let e = super::ldd_missing_libraries(
+            bin,
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no ldd")),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&e, crate::Error::Service(m) if m.contains("`ldd` did not run")),
+            "{e}"
+        );
+        // ldd ran and failed.
+        let e = super::ldd_missing_libraries(
+            bin,
+            out(1, "", "ldd: /opt/cua-spacesd: Permission denied"),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&e, crate::Error::Service(m) if m.contains("Permission denied")),
+            "{e}"
+        );
+        // A static binary has nothing to miss; missing ones are named.
+        assert!(
+            super::ldd_missing_libraries(bin, out(1, "", "\tnot a dynamic executable\n"))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            super::ldd_missing_libraries(bin, out(0, "\tlibXi.so.6 => not found\n", "")).unwrap(),
+            vec!["libXi.so.6"]
+        );
+        assert!(
+            super::ldd_missing_libraries(bin, out(0, "\tlibc.so.6 => /lib/libc.so.6\n", ""))
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -3819,7 +4112,7 @@ mod tests {
             h.instructions
                 .contains("Privacy & Security → Local Network")
         );
-        assert!(h.instructions.contains("`cua daemon stop`"));
+        assert!(h.instructions.contains("`cua-spaces daemon stop`"));
     }
 
     #[test]
@@ -3936,7 +4229,6 @@ mod tests {
 
     #[test]
     fn share_edges_go_into_the_policy_with_owner_only_token_files() {
-        use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
         let host = Host::new(dir.path());
         // No host policy: nothing to join with.
@@ -3960,10 +4252,14 @@ mod tests {
         assert!(valid_machine_id(&p.edges[0].machine_id));
         let tf = &p.edges[0].token_file;
         assert_eq!(std::fs::read_to_string(tf).unwrap().trim(), "secret");
-        assert_eq!(
-            std::fs::metadata(tf).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(tf).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
         // The token is never in the policy itself.
         assert!(
             !std::fs::read_to_string(host.paths.policy())

@@ -24,22 +24,20 @@ The typed slice covers the cross-platform session lifecycle tools:
 
 Ordinary calls do not need `start_session`. The runtime creates one implicit
 session for the authenticated transport lease and reuses it until transport
-close, explicit end, or five minutes of inactivity. The deprecated
-`escalate_session` and `get_session_state` tools were removed in 0.48.0; select
-window or desktop modality on each action and use `get_session` for session
-state.
+close, explicit end, or five minutes of inactivity. Select the window or
+desktop on each action and use `get_session` to inspect session state.
 
 It also covers the portable whole-desktop loop:
 
-- `get_desktop_state`
-- `get_screen_size`
-- `get_cursor_position`
-- `move_cursor` with an exact per-call window or desktop `target`
+- `get_desktop_state` for a screenshot, or just display geometry or pointer
+  position with `metadata_only` set to `display` or `pointer`
 - `set_window_frame` for exact, read-back-verified top-level window geometry
 - `invoke_menu` for an exact native application-menu path resolved live at each hop
-- `click` with an exact per-call window or desktop `target`
+- `click` with an exact per-call window or desktop `target`, `count` and `button`
+  (use `none` with coordinates to hover)
 - `drag` and `scroll` in native desktop coordinates
-- `type_text`, `press_key`, and `hotkey` against the foreground application
+- `type_text` and `press_key` against the foreground application, including
+  shortcuts with `modifiers`
 - `clipboard_read` for available types and opt-in plain-text readback
 - `clipboard_write` for text, image, and file-URL clipboard content
 
@@ -52,12 +50,22 @@ explicit `ActionTarget`, and an explicit `InputDeliveryMode`, and returns
 See the [0.8 SDK contract migration](../docs/native-window-sdk-migration.md)
 for the intentional SDK break and unchanged CLI/MCP wire forms.
 
+On macOS, an element's application-defined actions are published in the optional
+`custom_actions` output field as `{name, raw}` records. `name` is the readable
+action label; `raw` is the exact action envelope supplied by the application.
+Either can be passed as `click.action`. Standard AX actions remain in `actions`.
+Windows and Linux do not emit `custom_actions`. This additive element output
+does not change `ActionResult` or the RFC #4009 action-outcome contract.
+
+macOS retains groups and scroll areas whose batched attributes contain a title,
+description, value, or help. Empty layout containers still collapse before the
+action-name request, including containers exposing only actions, so layout-only
+nodes do not acquire an additional AX round trip.
+
 The canonical session-owned cursor slice is shared exactly by MCP and both
 generated SDKs:
 
-- `set_agent_cursor_enabled`
-- `set_agent_cursor_motion`
-- `set_agent_cursor_theme`
+- `set_agent_cursor` to update `enabled`, `motion`, `theme` or `badge` on a session
 - `get_agent_cursor_state`
 
 Cursor artwork is selected by installed theme ID. Theme installation and
@@ -79,14 +87,11 @@ The checked-observation slice is also shared by MCP and both generated SDKs:
 Session contracts are marked `canonical_runtime`: the same typed Rust input,
 output, and metadata declaration builds the live MCP tool. The preferred action
 target is a tagged union: `{kind:"window", pid, window_id}` or
-`{kind:"desktop", display_id:"primary"}`. Legacy flat `scope`, `pid`, and
-`window_id` fields remain accepted during the compatibility window but cannot
-be mixed with `target`. Desktop contracts
-are marked `portable_subset`: their typed Rust inputs are a deliberately
-narrower projection of the richer macOS, Linux, and Windows runtime schemas.
-Platform handlers retain their existing wire parsers, including the legacy
-desktop-coordinate click projection. The SDK serializes its stricter click
-addressing to those same native fields. Successful
+`{kind:"desktop", display_id:"primary"}`. The SDK uses `target`. Native MCP
+calls may also address a window with `pid` and `window_id` or the desktop
+with `scope: "desktop"`. Do not mix those fields with `target`. Desktop
+contracts are marked `portable_subset` because their typed Rust inputs
+project a subset of the richer platform schemas. Successful
 SDK-path structured payloads are validated against the shared Rust output
 types in the live registry.
 
@@ -110,7 +115,7 @@ Compatibility is tracked separately at each boundary:
 
 | Field | Current | Meaning |
 | --- | --- | --- |
-| `contract_version` | `0.8.0` | Generated manifest and typed SDK shape |
+| `contract_version` | `0.10.0` | Generated manifest and typed SDK shape |
 | `tools_list_schema_version` | `1` | cua-driver `tools/list` extension shape |
 | `capability_version` | `1` | Additive capability-token vocabulary |
 | `mcp_protocol_version` | `2025-06-18` | Legacy `initialize.params.protocolVersion` and loopback HTTP compatibility version; modern stdio negotiation is endpoint-owned |
@@ -138,3 +143,12 @@ SDK loader tests live in `python/tests/test_uniffi_loader.py` and
 deterministically regenerates both UniFFI binding sets, verifies parity against
 the live tool registry, and crosses the real Python and Node FFI loaders into a
 deterministic daemon-socket fixture.
+
+## Runtime conformance witness
+
+The generated manifest and live `tools/list` surface describe advertised
+contract shape. A separate experimental typed
+[`RuntimeWitnessV0`](../docs/runtime-conformance-witness-v0.md) records
+metadata-only evidence that one concrete build/platform actually exercised a
+small read-only probe set. It consumes the existing capability vocabulary and
+output validators; it is not another capability registry.

@@ -8,17 +8,24 @@
 use std::collections::HashMap;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::{Duration, Instant};
 
+use super::hyprland_compatibility::Admission;
 use crate::interaction::operation_deadline;
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 
 const TIMEOUT: Duration = Duration::from_secs(3);
 const CANCELLATION_POLL: Duration = Duration::from_millis(25);
+/// Gap between acknowledged `type_text` characters. The plugin's
+/// acknowledgement says the compositor delivered the key, not that the client
+/// read it, and Wayland gives a compositor no fence on a client's event
+/// processing. Measured in #3901 on Hyprland 0.56.2: 10 ms dropped keys from a
+/// native GTK burst, 25 ms passed `type_text("abc")`, Return, save and
+/// document read-back.
 const TEXT_ACTION_GAP: Duration = Duration::from_millis(25);
 const MAX_PACKET: usize = 2048;
 const MAX_LANES: usize = 2;
@@ -232,6 +239,28 @@ impl std::fmt::Display for DispatchUnknown {
 
 impl std::error::Error for DispatchUnknown {}
 
+/// The plugin's fixed failure detail and availability predicate for an
+/// uncertain foreground reply. Only plain identifiers are carried; the
+/// outcome stays unknown and is never retried.
+fn partial_unknown_cause(reply: &Value) -> String {
+    let identifier = |field: &str| {
+        reply[field]
+            .as_str()
+            .filter(|text| {
+                !text.is_empty()
+                    && text.len() <= 64
+                    && text.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+            })
+            .map(str::to_owned)
+    };
+    match (identifier("detail"), identifier("unavailable")) {
+        (Some(detail), Some(unavailable)) => format!(" ({detail}; unavailable: {unavailable})"),
+        (Some(detail), None) => format!(" ({detail})"),
+        (None, Some(unavailable)) => format!(" (unavailable: {unavailable})"),
+        (None, None) => String::new(),
+    }
+}
+
 pub(crate) fn unknown_dispatch(error: anyhow::Error, acknowledged_phases: u32) -> anyhow::Error {
     DispatchUnknown {
         acknowledged_phases,
@@ -241,19 +270,27 @@ pub(crate) fn unknown_dispatch(error: anyhow::Error, acknowledged_phases: u32) -
 }
 
 pub fn enabled() -> bool {
-    super::is_wayland()
-        && super::hyprland::is_session()
-        && (protocol() == InputProtocol::Experiment
-            || (0..MAX_LANES).any(|lane| {
-                socket_path(lane).ok().is_some_and(|path| {
-                    std::fs::symlink_metadata(path)
-                        .ok()
-                        .is_some_and(|metadata| {
-                            metadata.file_type().is_socket()
-                                && metadata.uid() == unsafe { libc::geteuid() }
-                        })
-                })
-            }))
+    input_dir().is_some()
+}
+
+/// The directory of the plugin's lane sockets, while input is enabled.
+pub(super) fn input_dir() -> Option<PathBuf> {
+    if !super::is_wayland() || !super::hyprland::is_session() {
+        return None;
+    }
+    let dir = super::hyprland::instance_dir().ok()?;
+    let enabled = protocol() == InputProtocol::Experiment
+        || (0..MAX_LANES).any(|lane| {
+            socket_path(&dir, lane).ok().is_some_and(|path| {
+                std::fs::symlink_metadata(path)
+                    .ok()
+                    .is_some_and(|metadata| {
+                        metadata.file_type().is_socket()
+                            && metadata.uid() == unsafe { libc::geteuid() }
+                    })
+            })
+        });
+    enabled.then_some(dir)
 }
 
 /// Whether background (isolated seat) input can reach window `address` of
@@ -263,7 +300,7 @@ pub fn enabled() -> bool {
 /// meaningful while [`enabled`].
 pub fn background_admission(pid: u32, address: u64) -> std::result::Result<(), &'static str> {
     if protocol() == InputProtocol::Production {
-        super::hyprland_compatibility::admit(pid, address, false)
+        super::hyprland_compatibility::admit(pid, address, false).map(|_| ())
     } else {
         Ok(())
     }
@@ -363,25 +400,8 @@ struct Client {
     sequence: u64,
 }
 
-fn socket_path(lane: usize) -> Result<PathBuf> {
-    let runtime =
-        PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").context("missing XDG_RUNTIME_DIR")?);
-    let signature =
-        std::env::var("HYPRLAND_INSTANCE_SIGNATURE").context("missing Hyprland instance")?;
-    ensure!(runtime.is_absolute(), "XDG_RUNTIME_DIR must be absolute");
-    ensure!(
-        !signature.is_empty()
-            && signature
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-            && signature != "."
-            && signature != "..",
-        "invalid Hyprland instance"
-    );
-    Ok(runtime
-        .join("hypr")
-        .join(signature)
-        .join(protocol().socket_name(lane)?))
+fn socket_path(instance_dir: &Path, lane: usize) -> Result<PathBuf> {
+    Ok(instance_dir.join(protocol().socket_name(lane)?))
 }
 
 fn hex_field(value: &Value, name: &str) -> Result<String> {
@@ -655,7 +675,7 @@ impl Client {
         action: Action,
         started: Option<tokio::sync::oneshot::Sender<()>>,
         route: DeliveryRoute,
-        attest: fn(&Self) -> Result<()>,
+        attest: impl FnOnce(&Self) -> Result<()>,
     ) -> Result<Value> {
         self.cancellation.check()?;
         ensure!(self.lane.is_some(), "isolated input lane is not claimed");
@@ -750,7 +770,10 @@ impl Client {
             && reply["code"] == "foreground_partial_unknown"
         {
             return Err(unknown_dispatch(
-                anyhow::anyhow!("foreground activation or input may have started"),
+                anyhow::anyhow!(
+                    "foreground activation or input may have started{}",
+                    partial_unknown_cause(&reply)
+                ),
                 u32::from(acknowledged),
             ));
         }
@@ -929,8 +952,8 @@ impl SessionClient {
                     return Ok(slot);
                 }
                 Err(TryLockError::WouldBlock) => {
-                    crate::input::action::admit(|| ())?;
-                    crate::interaction::pause(CANCELLATION_POLL);
+                    cua_driver_core::desktop_state::Dispatch::current().admit()?;
+                    std::thread::sleep(CANCELLATION_POLL);
                 }
                 Err(TryLockError::Poisoned(_)) => bail!("input connection poisoned"),
             }
@@ -1225,7 +1248,8 @@ fn execute_actions_routed(
 ) -> Result<Value> {
     let (pid, address) = target;
     cancellation.check()?;
-    ensure!(enabled(), "Hyprland isolated input is unavailable");
+    // Resolved before the client lock, so that a scan never runs under it.
+    let instance_dir = input_dir().context("Hyprland isolated input is unavailable")?;
     ensure!(
         pid > 0 && address > 0,
         "exact pid and window address required"
@@ -1235,12 +1259,14 @@ fn execute_actions_routed(
         route == DeliveryRoute::Background || protocol() == InputProtocol::Production,
         "foreground input requires production protocol; no downgrade is permitted"
     );
+    let mut admission = Admission::Driver;
     if route == DeliveryRoute::Background && protocol() == InputProtocol::Production {
         let keyboard = actions
             .iter()
             .any(|action| matches!(action, Action::Key { .. } | Action::TextKey { .. }));
-        if let Err(reason) = super::hyprland_compatibility::admit(pid, address, keyboard) {
-            return Ok(json!({"ok":false,"code":reason,"detail":reason}));
+        match super::hyprland_compatibility::admit(pid, address, keyboard) {
+            Ok(admitted) => admission = admitted,
+            Err(reason) => return Ok(json!({"ok":false,"code":reason,"detail":reason})),
         }
     }
     let client = session_client(&owner)?;
@@ -1249,7 +1275,7 @@ fn execute_actions_routed(
         let lane = client.lane.context("missing claimed input lane")?;
         if client.pid != pid
             || client.address != address
-            || client.path != socket_path(lane)?
+            || client.path != socket_path(&instance_dir, lane)?
             || client.protocol != protocol()
             || client.delivery_route.is_some_and(|bound| bound != route)
         {
@@ -1259,7 +1285,7 @@ fn execute_actions_routed(
     if slot.is_none() {
         *slot = Some(claim_available(|lane| {
             Client::connect(
-                socket_path(lane)?,
+                socket_path(&instance_dir, lane)?,
                 owner.clone(),
                 pid,
                 address,
@@ -1271,7 +1297,12 @@ fn execute_actions_routed(
     slot.as_mut()
         .context("missing input connection")?
         .cancellation = cancellation;
-    dispatch_actions_in_slot(&mut slot, actions, started, route, text, Client::attest)
+    let mut value =
+        dispatch_actions_in_slot(&mut slot, actions, started, route, text, Client::attest)?;
+    if admission == Admission::User {
+        value["admission"] = json!("user");
+    }
+    Ok(value)
 }
 
 fn dispatch_actions_in_slot(
@@ -1280,7 +1311,7 @@ fn dispatch_actions_in_slot(
     started: Option<tokio::sync::oneshot::Sender<()>>,
     route: DeliveryRoute,
     text: bool,
-    attest: fn(&Client) -> Result<()>,
+    attest: impl Fn(&Client) -> Result<()>,
 ) -> Result<Value> {
     dispatch_in_slot(
         slot,
@@ -1296,11 +1327,11 @@ fn dispatch_actions_in_slot(
                     actions.into_iter().next().context("missing input action")?,
                     started,
                     route,
-                    attest,
+                    &attest,
                 );
             }
             execute_text_actions(actions, route, |action| {
-                client.execute_routed_with_attest(action, None, route, attest)
+                client.execute_routed_with_attest(action, None, route, &attest)
             })
         },
     )
@@ -1379,8 +1410,45 @@ fn dispatch_in_slot(
         // Report the compositor-assigned lane for diagnostics. It is not a
         // credential or a caller-selected seat.
         value["lane"] = json!(lane);
+        explain_session_unavailable(value, super::hyprland::projected_unavailable);
     }
     result
+}
+
+/// `session_unavailable` alone does not tell a caller what to do. Name the
+/// plugin's failed availability predicate and the routes that still work;
+/// never wake the display, unlock, or retry here. For an older plugin that
+/// does not name it, use only what the compositor reports: a session lock,
+/// then an output in standby.
+fn explain_session_unavailable(
+    value: &mut Value,
+    projected: impl FnOnce() -> Option<&'static str>,
+) {
+    let unavailable = value["ok"] == false
+        && ["code", "detail", "reason"].iter().any(|field| {
+            value[*field] == "session_unavailable"
+                || value[*field] == "foreground_session_unavailable"
+        });
+    if !unavailable {
+        return;
+    }
+    let predicate = match value["unavailable"].as_str() {
+        Some(predicate) => Some(predicate.to_owned()),
+        None => projected().map(str::to_owned),
+    };
+    if predicate.as_deref() == Some("compositor_dpms_off") {
+        value["display_asleep"] = json!(true);
+        value["hint"] = json!(
+            "The display is powered off (DPMS standby), so Hyprland input is refused until it is \
+             on. Browser commands via browser_cdp and accessibility actions do not need the display."
+        );
+    } else if predicate.as_deref() == Some("session_locked") {
+        value["session_locked"] = json!(true);
+        value["hint"] = json!(
+            "The Hyprland session is locked, so input is refused until the person unlocks it. \
+             Reading a bound tab with browser_cdp does not require input focus."
+        );
+    }
 }
 
 fn terminal_connection_result(value: &Value) -> bool {
@@ -1406,21 +1474,12 @@ mod tests {
     use std::os::fd::FromRawFd;
     const TOKEN: &str = "0123456789abcdef0123456789abcdef";
     static POOL_TEST_LOCK: Mutex<()> = Mutex::new(());
-    thread_local! {
-        static TEST_ATTESTATIONS: Cell<usize> = const { Cell::new(0) };
-    }
 
-    fn record_test_attestation(_: &Client) -> Result<()> {
-        TEST_ATTESTATIONS.set(TEST_ATTESTATIONS.get() + 1);
-        Ok(())
-    }
-
-    fn reset_test_attestations() {
-        TEST_ATTESTATIONS.set(0);
-    }
-
-    fn test_attestations() -> usize {
-        TEST_ATTESTATIONS.get()
+    fn count_checks(checks: &Cell<usize>) -> impl Fn(&Client) -> Result<()> + '_ {
+        |_| {
+            checks.set(checks.get() + 1);
+            Ok(())
+        }
     }
 
     fn production_test_client() -> (Client, socket2::Socket) {
@@ -1472,7 +1531,8 @@ mod tests {
     }
 
     fn dispatch_production_key(slot: &mut Option<Client>, route: DeliveryRoute) -> Result<Value> {
-        dispatch_actions_in_slot(
+        let checks = Cell::new(0);
+        let reply = dispatch_actions_in_slot(
             slot,
             vec![Action::Key {
                 key: "a".into(),
@@ -1481,8 +1541,10 @@ mod tests {
             None,
             route,
             false,
-            record_test_attestation,
-        )
+            count_checks(&checks),
+        );
+        assert_eq!(checks.get(), 1);
+        reply
     }
 
     fn scroll_values(actions: &[Action]) -> Vec<String> {
@@ -1635,7 +1697,7 @@ mod tests {
             })
             .unwrap());
         assert_eq!(handshake_attestations, 1);
-        reset_test_attestations();
+        let checks = Cell::new(0);
         let mut slot = Some(client);
         for (call, text) in ["abc", "de"].into_iter().enumerate() {
             let result = dispatch_actions_in_slot(
@@ -1644,11 +1706,11 @@ mod tests {
                 None,
                 DeliveryRoute::Foreground,
                 true,
-                record_test_attestation,
+                count_checks(&checks),
             )
             .unwrap();
             assert_eq!(result["delivery"]["delivered_count"], text.len());
-            assert_eq!(test_attestations(), call + 1);
+            assert_eq!(checks.get(), call + 1);
             assert!(slot.is_some());
         }
         server.join().unwrap();
@@ -1686,7 +1748,7 @@ mod tests {
 
     #[test]
     fn background_text_binds_each_key_to_the_exact_target() {
-        reset_test_attestations();
+        let checks = Cell::new(0);
         let (client, peer) = production_test_client();
         let server = std::thread::spawn(move || {
             for sequence in 1..=3 {
@@ -1702,7 +1764,7 @@ mod tests {
             None,
             DeliveryRoute::Background,
             true,
-            record_test_attestation,
+            count_checks(&checks),
         )
         .unwrap();
         assert_eq!(result["route"], "synthetic_events");
@@ -1710,7 +1772,7 @@ mod tests {
             result["delivery"],
             json!({"mode":"background","delivered_count":3})
         );
-        assert_eq!(test_attestations(), 3);
+        assert_eq!(checks.get(), 3);
         assert!(slot.is_some());
         drop(slot);
         server.join().unwrap();
@@ -1786,7 +1848,7 @@ mod tests {
             None,
             DeliveryRoute::Foreground,
             true,
-            record_test_attestation,
+            |_| Ok(()),
         )
         .unwrap();
         assert_eq!(result["code"], "desktop_changed");
@@ -1836,7 +1898,7 @@ mod tests {
             None,
             DeliveryRoute::Foreground,
             true,
-            record_test_attestation,
+            |_| Ok(()),
         )
         .unwrap();
         assert_eq!(result["code"], "target_changed");
@@ -1921,9 +1983,86 @@ mod tests {
     }
 
     #[test]
+    fn production_foreground_session_refusals_keep_their_predicate() {
+        // The plugin's pre-activation foreground refusal: labelled.
+        let mut value = json!({"ok":false,"code":"foreground_unavailable",
+            "detail":"foreground_session_unavailable","unavailable":"session_locked"});
+        explain_session_unavailable(&mut value, || None);
+        assert_eq!(value["session_locked"], true);
+        // After activation may have started, the outcome stays unknown and
+        // never retries, but the fixed cause survives into the error.
+        let reply = json!({"ok":false,"code":"foreground_partial_unknown",
+            "detail":"foreground_session_unavailable","unavailable":"compositor_dpms_off"});
+        assert_eq!(
+            partial_unknown_cause(&reply),
+            " (foreground_session_unavailable; unavailable: compositor_dpms_off)"
+        );
+        let error = unknown_dispatch(
+            anyhow::anyhow!(
+                "foreground activation or input may have started{}",
+                partial_unknown_cause(&reply)
+            ),
+            1,
+        );
+        assert!(error.is::<DispatchUnknown>());
+        assert!(error
+            .to_string()
+            .contains("unavailable: compositor_dpms_off"));
+        // Anything but a plain identifier is dropped.
+        let hostile = json!({"ok":false,"code":"foreground_partial_unknown",
+            "detail":"Window \"secret\"","unavailable":"x y"});
+        assert_eq!(partial_unknown_cause(&hostile), "");
+    }
+
+    #[test]
+    fn session_refusals_name_the_failed_predicate_without_guessing() {
+        let refusal = |predicate: Option<&str>| {
+            let mut value =
+                json!({"ok":false,"code":"foreground_unavailable","detail":"session_unavailable"});
+            if let Some(predicate) = predicate {
+                value["unavailable"] = json!(predicate);
+            }
+            value
+        };
+        // The plugin's predicate wins over any compositor projection.
+        let mut value = refusal(Some("compositor_dpms_off"));
+        explain_session_unavailable(&mut value, || panic!("predicate present"));
+        assert_eq!(value["display_asleep"], true);
+        assert!(value["hint"].as_str().unwrap().contains("browser_cdp"));
+        let mut value = refusal(Some("session_locked"));
+        explain_session_unavailable(&mut value, || Some("compositor_dpms_off"));
+        assert_eq!(value["session_locked"], true);
+        assert!(value.get("display_asleep").is_none());
+        // Another named predicate is passed through unlabelled.
+        let mut value = refusal(Some("plugin_suspended"));
+        explain_session_unavailable(&mut value, || Some("compositor_dpms_off"));
+        assert_eq!(value, refusal(Some("plugin_suspended")));
+        // An older plugin: label only what the compositor reports. The live
+        // case was a lock with the display on: never "asleep".
+        let mut value = refusal(None);
+        explain_session_unavailable(&mut value, || Some("session_locked"));
+        assert_eq!(value["session_locked"], true);
+        assert!(value.get("display_asleep").is_none());
+        let mut value = refusal(None);
+        explain_session_unavailable(&mut value, || Some("compositor_dpms_off"));
+        assert_eq!(value["display_asleep"], true);
+        let mut value = refusal(None);
+        explain_session_unavailable(&mut value, || None);
+        assert_eq!(value, refusal(None));
+        // Not a session refusal, or a success: unchanged.
+        for mut value in [
+            json!({"ok":false,"code":"lane_busy","detail":"lane_busy"}),
+            json!({"ok":true}),
+        ] {
+            let before = value.clone();
+            explain_session_unavailable(&mut value, || Some("compositor_dpms_off"));
+            assert_eq!(value, before);
+        }
+    }
+
+    #[test]
     fn production_entry_never_retries_an_uncertain_dispatch() {
         for route in [DeliveryRoute::Foreground, DeliveryRoute::Background] {
-            reset_test_attestations();
             let (client, peer) = production_test_client();
             let server = std::thread::spawn(move || {
                 serve_key_target(&peer, route, 1, 11);
@@ -1939,7 +2078,6 @@ mod tests {
             let error = dispatch_production_key(&mut slot, route).unwrap_err();
             assert!(error.is::<DispatchUnknown>());
             assert!(slot.is_none());
-            assert_eq!(test_attestations(), 1);
             server.join().unwrap();
         }
     }
@@ -1947,7 +2085,6 @@ mod tests {
     #[test]
     fn production_entry_never_retries_a_stale_geometry_refusal() {
         for route in [DeliveryRoute::Foreground, DeliveryRoute::Background] {
-            reset_test_attestations();
             let (client, peer) = production_test_client();
             let server = std::thread::spawn(move || {
                 serve_key_target(&peer, route, 1, 11);
@@ -1966,7 +2103,6 @@ mod tests {
             assert_eq!(reply["code"], "stale_geometry");
             assert_eq!(reply["detail"], "stale_geometry");
             assert_eq!(slot.as_ref().unwrap().sequence, 1);
-            assert_eq!(test_attestations(), 1);
             drop(slot);
             server.join().unwrap();
         }
@@ -2615,7 +2751,7 @@ mod tests {
                 Action::Hover { x: 1.0, y: 1.0 },
                 None,
                 DeliveryRoute::Background,
-                record_test_attestation,
+                |_| Ok(()),
             )
             .unwrap();
         assert_eq!(reply["ok"], false);
@@ -2638,7 +2774,7 @@ mod tests {
                 Action::Hover { x: 1.0, y: 1.0 },
                 None,
                 DeliveryRoute::Foreground,
-                record_test_attestation,
+                |_| Ok(()),
             )
             .is_err());
     }
@@ -2684,7 +2820,7 @@ mod tests {
                         Action::Hover { x: 10.0, y: 20.0 },
                         None,
                         DeliveryRoute::Background,
-                        record_test_attestation,
+                        |_| Ok(()),
                     )
                     .unwrap();
                 assert_eq!(reply["ok"], true);

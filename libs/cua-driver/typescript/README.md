@@ -34,7 +34,8 @@ import {
   CursorReducedMotion,
   EndSessionInput,
   GetDesktopStateInput,
-  SetAgentCursorThemeInput,
+  CursorThemeSelection,
+  SetAgentCursorInput,
   StartSessionInput,
 } from "@trycua/cua-driver"
 
@@ -46,11 +47,13 @@ await driver.startSession(
 )
 
 try {
-  await driver.setAgentCursorTheme(
-    SetAgentCursorThemeInput.new({
+  await driver.setAgentCursor(
+    SetAgentCursorInput.new({
       session: "demo",
-      themeId: "cua.default",
-      reducedMotion: CursorReducedMotion.Auto,
+      theme: CursorThemeSelection.new({
+        themeId: "cua.default",
+        reducedMotion: CursorReducedMotion.Auto,
+      }),
     }),
   )
   const desktop = await driver.getDesktopState(
@@ -79,7 +82,7 @@ end, or five minutes of inactivity. Use a named session when application code
 needs to configure or inspect that run explicitly.
 
 The agent cursor is session-owned and initializes on the first cursor-bearing
-action, including `moveCursor`. Its default theme and custom dotLottie
+action, including `click` with `ClickButton.None`. Its default theme and custom dotLottie
 authoring workflow are documented in
 [`docs/cursor-themes.md`](../docs/cursor-themes.md). Custom source is compiled
 and installed with the local CLI; SDK and MCP tools select only an installed
@@ -201,8 +204,11 @@ for its generation, observe unexpected termination with
 Rust host also closes a parent-liveness pipe on normal destruction so the daemon
 cannot remain orphaned after a host crash.
 
-For startup troubleshooting, create the host with
-`EmbeddedCuaDriverHost.withOptions()` and set `captureStderr: true`. After a
+To start the daemon without the agent cursor overlay, create the host with
+`EmbeddedCuaDriverHost.withOptions()` and set `noOverlay: true`; the host then
+passes `--no-overlay` to the `serve` process it owns. The default is `false`.
+
+For startup troubleshooting, set `captureStderr: true` on the same options. After a
 failed start, `lastDiagnostics()` returns the generation-scoped final 65,536
 bytes, exit code, and truncation state; a successful start clears the previous
 diagnostics. Captured text is raw child stderr and can contain application data,

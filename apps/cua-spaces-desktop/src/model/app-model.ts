@@ -38,7 +38,7 @@ import type {
   LocalStorage,
   SpaceCreateProgress,
 } from "../native/generated/index";
-import type { BulkResult, CreatingElsewhereRow, ListRead, LocalRuntimes, SpacesBackend } from "./backend";
+import { PROBE_SECONDS, type BulkResult, type CreatingElsewhereRow, type ListRead, type LocalRuntimes, type SpacesBackend } from "./backend";
 
 /** How many Spaces a bulk delete or leave works on at the same time. */
 const BULK_CONCURRENCY = 3;
@@ -178,8 +178,13 @@ export class AppModel {
   runtimeDoctor: LocalRuntimes | null = null;
   /** Your machines that provide Spaces, as New Space last read them. */
   hosts: AppSpaceHost[] = [];
+  /** Why the last read of your machines that provide Spaces failed, when it did (null when the last read worked). */
+  hostsError: string | null = null;
+  private hostsGeneration = 0;
   /** Windows or Linux without a usable local runtime: why, and the fix New Space offers (null when one is ready). */
   runtimeAdvice: WindowsRuntimeAdvice | null = null;
+  /** Windows: the app's own engine is installed but waits for a restart, so local Spaces can't be made yet. */
+  private restartBlocksLocal = false;
   readonly windowsRuntime: WindowsRuntime | null;
   readonly linuxRuntime: LinuxRuntime | null;
   /** How long one read of the registry may take before a refresh gives up on it (s). */
@@ -673,14 +678,43 @@ export class AppModel {
     if (kinds) this.runtimeKinds = kinds;
   }
 
+  static hostsErrorMessage(error: unknown): string {
+    if (error instanceof TimeoutError) {
+      return `Could not check your other computers within ${PROBE_SECONDS} s. Try again.`;
+    }
+    const detail = words(error).trim();
+    if (!detail) return "Could not load your other computers. Try again.";
+    return `Could not load your other computers: ${detail}`;
+  }
+
+  private static isDirectHost(space: AppSpace): boolean {
+    return (
+      space.provider === "direct" &&
+      !space.host &&
+      space.id.startsWith("direct:") &&
+      space.id.length > "direct:".length &&
+      space.sdk?.features.includes("host_spaces") === true
+    );
+  }
+
+  private static directHostId(space: AppSpace): string | undefined {
+    if (!AppModel.isDirectHost(space)) return undefined;
+    return space.name.trim() || space.id.slice("direct:".length);
+  }
+
   /** What New Space knows, freshly probed; every probe runs at once and each is bounded. */
   async newSpaceEnv(): Promise<AppWizardEnv> {
     const b = this.backend;
-    const [runtimes, storage, gpus, hosts, lume, linux, vms] = await Promise.all([
+    const generation = ++this.hostsGeneration;
+    const readHosts = b.hosts().then(
+      (hosts) => ({ ok: true as const, hosts }),
+      (error: unknown) => ({ ok: false as const, error }),
+    );
+    const [runtimes, storage, gpus, hostsResult, lume, linux, vms] = await Promise.all([
       b.localRuntimes(),
       b.localStorage(),
       b.gpuChoices(),
-      b.hosts(),
+      readHosts,
       b.lumeSource(),
       b.linuxSource(),
       b.runningMacosVms(),
@@ -688,7 +722,14 @@ export class AppModel {
     ]);
     this.lumeSource = lume;
     this.linuxSource = linux;
-    this.hosts = hosts;
+    if (generation === this.hostsGeneration) {
+      if (hostsResult.ok) {
+        this.hosts = hostsResult.hosts;
+        this.hostsError = null;
+      } else {
+        this.hostsError = AppModel.hostsErrorMessage(hostsResult.error);
+      }
+    }
     // Lume did not answer this time: keep what it said last.
     this.runningMacosVms = vms ?? this.runningMacosVms;
     await this.readRuntimeAdvice(runtimes);
@@ -699,27 +740,26 @@ export class AppModel {
   private async readRuntimeAdvice(runtimes: LocalRuntimes | null): Promise<void> {
     if (!runtimes) return;
     const w = this.windowsRuntime;
+    this.restartBlocksLocal = false;
     if (runtimes.ready.length > 0) {
+      // Only the app's own engine, and Windows still has to restart for it: it is not ready yet.
+      if (w && runtimes.ready.every((r) => r === "managed") && (await w.restartWanted().catch(() => false))) {
+        this.restartBlocksLocal = true;
+        this.runtimeAdvice = await w.advice().catch(() => null);
+        return;
+      }
       w?.settled();
       this.runtimeAdvice = null;
       return;
     }
-    // Windows: Cua Spaces runs its own engine in WSL 2; when the doctor says why it cannot
-    // (WSL 2 or virtualization off), that is the reason, not "install Docker Desktop".
+    // Windows: Cua Spaces runs its own engine in WSL 2 and never offers Docker Desktop.
+    // When the doctor says why it cannot, that is the reason; WSL 2 not set up is one
+    // click here (one Windows prompt), anything else (virtualization off, no disk) is
+    // the doctor's own words.
     const managed = runtimes.details.get("managed");
     if (process.platform === "win32" && managed && /wsl|virtual|not enough disk space/i.test(managed)) {
-      this.runtimeAdvice = {
-        reason: managed,
-        fix: /Windows feature|wsl --install/i.test(managed)
-          ? {
-              action: "open-windows-features",
-              label: "Open Windows Features",
-              note: "Turn on the listed features, then restart this PC and open Cua Spaces again.",
-              busy: false,
-              termsUrl: null,
-            }
-          : null,
-      };
+      const setUp = /not installed|Windows feature|wsl --install|Virtual Machine Platform/i.test(managed);
+      this.runtimeAdvice = setUp && w ? await w.advice().catch(() => ({ reason: managed, fix: null })) : { reason: managed, fix: null };
       return;
     }
     if (w) this.runtimeAdvice = await w.advice().catch(() => null);
@@ -731,7 +771,7 @@ export class AppModel {
     return this.runtimeAdvice?.fix ?? null;
   }
 
-  /** Runs a New Space fix ("Install Docker Desktop"); the page reads the options again to follow it. */
+  /** Runs a New Space fix ("Set up Linux support"); the page reads the options again to follow it. */
   fixRuntime(action: RuntimeFixAction): void {
     if (action === "restart-app") {
       if (!this.linuxRuntime) throw new Error("no runtime fix on this system");
@@ -748,7 +788,7 @@ export class AppModel {
   }
 
   private wizardEnv(runtimes: LocalRuntimes | null, storage: LocalStorage | null, gpus: AppGpuChoice[] | null): AppWizardEnv {
-    const backends = runtimes?.ready;
+    const backends = this.restartBlocksLocal ? [] : runtimes?.ready;
     const env: AppWizardEnv = {
       defaultLocation: this.settings.defaultLocation,
       localAvailable: backends ? backends.length > 0 : true,
@@ -814,7 +854,15 @@ export class AppModel {
     // on vmnet): ask now, while the person who pressed Create is here.
     if (args.on === "local") this.host.requestLocalNetwork();
     const machine = args.on.startsWith("host:") ? args.on.slice("host:".length) : undefined;
-    const provider = args.on === "local" ? this.native.AppSpaceProvider.Local : this.native.AppSpaceProvider.Relay;
+    const hostEntry = machine !== undefined ? this.hosts.find((h) => h.id === machine) : undefined;
+    const isDirect =
+      machine !== undefined &&
+      (hostEntry !== undefined
+        ? hostEntry.via === "direct"
+        : (this.hosts.length === 0 || machine.startsWith("direct:")) &&
+          this.spaces.some((s) => AppModel.isDirectHost(s) && (s.id === machine || AppModel.directHostId(s) === machine)));
+    const provider =
+      args.on === "local" ? this.native.AppSpaceProvider.Local : isDirect ? this.native.AppSpaceProvider.Direct : this.native.AppSpaceProvider.Relay;
     this.sendCreate(
       new this.native.AppCreateAction.Start({
         id: pendingId,
@@ -832,9 +880,14 @@ export class AppModel {
     );
   }
 
-  /** The name of one of your machines, from the Spaces it provides (or its own entry on the relay). */
+  /** The name of one of your machines, from the Spaces it provides (or its own entry on the relay or direct host list). */
   private machineName(id: string): string | undefined {
-    return this.spaces.find((s) => s.id === `relay:${id}`)?.name ?? this.spaces.find((s) => s.host === id && s.hostName)?.hostName;
+    return (
+      this.spaces.find((s) => s.id === `relay:${id}`)?.name ??
+      this.spaces.find((s) => s.host === id && s.hostName)?.hostName ??
+      this.hosts.find((h) => h.id === id)?.name ??
+      this.spaces.find((s) => AppModel.isDirectHost(s) && (s.id === id || AppModel.directHostId(s) === id))?.name
+    );
   }
 
   private async followCreate(args: AppCreateSpaceArgs, pendingId: string, progress?: (p: SpaceCreateProgress) => void): Promise<string> {
